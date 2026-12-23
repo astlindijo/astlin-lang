@@ -1,0 +1,105 @@
+import "std/ai/schema.ad" as schema
+
+fn main() {
+    nested_cases()
+    let empty = schema.object([], [])
+    assert(schema.matches(empty, json_object()))
+    assert(not schema.matches(empty, json_null()))
+    assert(not schema.matches(empty, json_parse("{\"extra\":1}")))
+    let spec = schema.object(["query", "count", "score", "exact"], ["string", "integer", "number", "boolean"])
+    assert(schema.valid(spec))
+    assert(json_as_str(spec["properties"]["count"]["type"]) == "integer")
+    assert(not json_as_bool(spec["additionalProperties"]))
+    let payload = json_parse("{\"exact\":true,\"score\":0.25,\"count\":9223372036854775807,\"query\":\"世界\"}")
+    assert(schema.matches(spec, payload))
+    assert(schema.matches(spec, json_set(payload, "score", json_int(1))))
+    assert(not schema.matches(spec, json_set(payload, "count", json_parse("9223372036854775808"))))
+    assert(not schema.matches(spec, json_set(payload, "count", json_parse("1.0"))))
+    assert(not schema.matches(spec, json_set(payload, "exact", json_string("true"))))
+    assert(not schema.matches(spec, json_set(payload, "query", json_null())))
+    assert(not schema.matches(spec, json_set(payload, "score", json_array())))
+    assert(not schema.matches(spec, json_parse("{\"other\":\"x\",\"count\":2,\"score\":0,\"exact\":true}")))
+    assert(not schema.valid(schema.object(["x", "x"], ["string", "string"])))
+    assert(not schema.valid(schema.object(["x"], [])))
+    assert(not schema.valid(schema.object(["x"], ["array"])))
+    assert(not schema.valid(json_set(spec, "required", json_from_strings(["query", "query", "score", "exact"]))))
+    assert(not schema.valid(json_set(spec, "required", json_parse("[1,2,3,4]"))))
+    assert(not schema.valid(json_set(spec, "additionalProperties", json_bool(true))))
+    assert(not schema.valid(json_set(spec, "unknown", json_string("constraint"))))
+    let constrained = json_set(spec["properties"]["query"], "minLength", json_int(1))
+    let nested = json_set(spec["properties"], "query", constrained)
+    assert(not schema.valid(json_set(spec, "properties", nested)))
+    for malformed in ["null", "false", "{}", "[]", "0", "\"\""] {
+        let bad = json_try_parse(malformed)
+        assert(not schema.matches(bad, payload))
+        for field in ["type", "properties", "required", "additionalProperties"] {
+            if field == "additionalProperties" and malformed == "false" { continue }
+            assert(not schema.matches(json_set(spec, field, bad), payload))
+        }
+    }
+    var names: list[str] = []
+    var types: list[str] = []
+    for i in range(64) {
+        names = append(names, str(i))
+        types = append(types, "string")
+    }
+    let wide = schema.object(names, types)
+    assert(schema.valid(wide))
+    let pair = schema.object(["a", "b"], ["integer", "integer"])
+    let first = json_set(json_object(), "a", wide)
+    let small = schema.object(slice(names, 0, 34), slice(types, 0, 34))
+    let large = schema.object(slice(names, 0, 35), slice(types, 0, 35))
+    assert(schema.valid(json_set(pair, "properties", json_set(first, "b", small))))
+    assert(not schema.valid(json_set(pair, "properties", json_set(first, "b", large))))
+    let overflow = json_set(wide, "properties", json_set(wide["properties"], "extra", wide["properties"]["0"]))
+    assert(not schema.valid(json_set(overflow, "required", json_from_strings(append(names, "extra")))))
+    assert(not schema.valid(schema.object(append(names, "extra"), append(types, "string"))))
+}
+
+fn wrap(field: json) -> json {
+    let base = schema.object(["field"], ["string"])
+    return json_set(base, "properties", json_set(json_object(), "field", field))
+}
+
+fn box(value: json) -> json {
+    return json_set(json_object(), "field", value)
+}
+
+fn nested_cases() {
+    let items = json_parse("{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}")
+    let spec = wrap(wrap(items))
+    assert(schema.valid(spec))
+    assert(schema.matches(spec, box(box(json_parse("[1,-2,3]")))))
+    assert(schema.matches(spec, box(box(json_array()))))
+    for bad in ["null", "1", "{}", "[1,false]", "[1.0]", "[9223372036854775808]"] {
+        assert(not schema.matches(spec, box(box(json_parse(bad)))))
+    }
+    assert(not schema.matches(spec, box(json_object())))
+    assert(not schema.matches(spec, box(json_set(box(json_array()), "extra", json_int(1)))))
+    assert(not schema.valid(wrap(json_set(wrap(items), "additionalProperties", json_bool(true)))))
+    assert(not schema.valid(wrap(json_set(items, "maxItems", json_int(3)))))
+    assert(not schema.valid(items))
+    let kinds = ["string", "number", "boolean"]
+    let values_by_kind = json_parse("[[\"a\"],[1,0.5],[false,true]]")
+    for i in range(len(kinds)) {
+        let scalar = json_set(json_object(), "type", json_string(kinds[i]))
+        let list_spec = wrap(json_set(items, "items", scalar))
+        assert(schema.matches(list_spec, box(values_by_kind[i])))
+        assert(not schema.matches(list_spec, box(values_by_kind[(i + 1) % 3])))
+    }
+    for bad in ["null", "1", "{}", "[]", "{\"type\":true}", "{\"type\":\"string\",\"extra\":1}"] {
+        assert(not schema.valid(wrap(json_set(items, "items", json_parse(bad)))))
+    }
+    assert(not schema.valid(wrap(json_set(items, "items", items))))
+    assert(not schema.valid(wrap(json_set(items, "items", schema.object([], [])))))
+    let deepest = wrap(wrap(wrap(spec)))
+    assert(schema.valid(deepest))
+    assert(schema.matches(deepest, box(box(box(box(box(json_array())))))))
+    assert(not schema.valid(wrap(deepest)))
+    var values = json_parse("[1]")
+    for i in range(12) {
+        values = json_flatten(json_push(json_push(json_array(), values), values))
+    }
+    assert(schema.matches(spec, box(box(values))))
+    assert(not schema.matches(spec, box(box(json_push(values, json_int(1))))))
+}

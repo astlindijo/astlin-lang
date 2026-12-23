@@ -1,0 +1,65 @@
+# Keep completed user/assistant pairs only. Never persist system prompts or credentials.
+struct History {
+    ok: bool
+    messages: json
+    error: str
+}
+
+fn empty() -> History {
+    return History(true, json_array(), "")
+}
+
+fn valid(messages: json) -> bool {
+    if json_kind(messages) != "array" or json_len(messages) > 128 or json_len(messages) % 2 != 0 { return false }
+    for i in range(json_len(messages)) {
+        let item = messages[i]
+        if json_kind(item) != "object" or json_len(item) != 2 { return false }
+        if json_kind(item["content"]) != "string" or json_len(item["content"]) > 16384 { return false }
+        var role = "user"
+        if i % 2 == 1 { role = "assistant" }
+        if json_kind(item["role"]) != "string" or json_as_str(item["role"]) != role { return false }
+    }
+    return true
+}
+
+fn load(path: str) -> History {
+    let data = read_snapshot(path)
+    if json_kind(data) == "bool" { return empty() }
+    if (json_kind(data) != "object" or json_kind(data["schema"]) != "string"
+        or json_as_str(data["schema"]) != "astlin-history-v1" or not valid(data["messages"])) {
+        return History(false, json_array(), "Invalid conversation history")
+    }
+    return History(true, data["messages"], "")
+}
+
+fn save(history: History, path: str) -> bool {
+    if not history.ok or not valid(history.messages) { return false }
+    let data = json_set(json_object(), "schema", json_string("astlin-history-v1"))
+    return atomic_write(path, json_dump(json_set(data, "messages", history.messages)))
+}
+
+fn message(role: str, content: str) -> json {
+    let item = json_set(json_object(), "role", json_string(role))
+    return json_set(item, "content", json_string(content))
+}
+
+fn remember(history: History, question: str, answer: str, pairs: int) -> History {
+    if not history.ok { return history }
+    if not valid(history.messages) or pairs < 1 or pairs > 64 or len(question) > 16384 or len(answer) > 16384 {
+        return History(false, history.messages, "Invalid history or conversation limits")
+    }
+    let count = json_len(history.messages)
+    var messages = json_array()
+    for i in range(max(0, count - (pairs - 1) * 2), count) {
+        messages = json_push(messages, history.messages[i])
+    }
+    messages = json_push(messages, message("user", question))
+    return History(true, json_push(messages, message("assistant", answer)), "")
+}
+
+fn context(history: History, system: str, prompt: str) -> json {
+    if not history.ok or not valid(history.messages) { return json_null() }
+    var messages = json_push(json_array(), message("system", system))
+    for i in range(json_len(history.messages)) { messages = json_push(messages, history.messages[i]) }
+    return json_push(messages, message("user", prompt))
+}

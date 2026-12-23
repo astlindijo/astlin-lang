@@ -14,6 +14,13 @@
   retrieval, model-tagged JSON indexes, persistence, and bounded source context.
 - Added `std/ai/http`, `llm`, `rag`, `pipeline`, and `tensor` modules, including chat,
   indexed/batched embeddings, bounded retries, structured results, and source-bearing answers.
+- Added bounded function calling, a search agent project template, strict structured
+  output requests and local validation for nested records and scalar arrays.
+- Added `json_schema`, `json_encode` and `json_decode` for typed struct contracts.
+- Added guarded agent runs with deadline and token checks, a monotonic clock and
+  a scored support ticket evaluation with synthetic fixtures.
+- Added concurrent agent requests, streamed chat text, private conversation snapshots,
+  MCP JSON tool calls, a trusted Python script bridge and optional Metal matrix products.
 - Added offline RAG and configured LLM project templates, `doctor --ai`, runnable examples,
   and native/sanitizer tests against local mock model servers.
 - Added [AI.md](AI.md) documenting contracts, provider protocols, cost/network behavior,

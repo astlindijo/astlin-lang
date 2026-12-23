@@ -1,0 +1,220 @@
+import "async.ad" as jobs
+import "llm.ad" as llm
+import "schema.ad" as schema
+
+struct Session {
+    tools: json
+    messages: json
+    seen: json
+    remaining: int
+}
+
+# Only a successful, unfinished step authorizes the application to consider a call.
+struct Step {
+    ok: bool
+    done: bool
+    text: str
+    error: str
+    name: str
+    arguments: json
+    call_id: str
+    status: int
+    usage: json
+    session: Session
+}
+
+fn rejected(status: int, error: str, usage: json) -> Step {
+    let empty = Session(json_array(), json_array(), json_object(), 0)
+    return Step(false, true, "", error, "", json_null(), "", status, usage, empty)
+}
+
+fn add(tools: json, name: str, description: str, parameters: json) -> json {
+    if json_kind(tools) != "array" { return json_null() }
+    var spec = json_set(json_object(), "name", json_string(name))
+    spec = json_set(spec, "description", json_string(description))
+    spec = json_set(spec, "parameters", parameters)
+    spec = json_set(spec, "strict", json_bool(true))
+    let tool = json_set(json_object(), "type", json_string("function"))
+    return json_push(tools, json_set(tool, "function", spec))
+}
+
+fn valid_name(name: str) -> bool {
+    if len(name) < 1 or len(name) > 64 { return false }
+    for i in range(len(name)) {
+        if not contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-", slice(name, i, i + 1)) { return false }
+    }
+    return true
+}
+
+fn valid_tools(tools: json) -> bool {
+    if json_kind(tools) != "array" or json_len(tools) < 1 or json_len(tools) > 64 { return false }
+    var names = json_object()
+    for i in range(json_len(tools)) {
+        let tool = tools[i]
+        if json_kind(tool) != "object" or json_len(tool) != 2 { return false }
+        if json_kind(tool["type"]) != "string" or json_as_str(tool["type"]) != "function" { return false }
+        let spec = tool["function"]
+        if json_kind(spec) != "object" or json_len(spec) != 4 { return false }
+        if json_kind(spec["name"]) != "string" or json_kind(spec["description"]) != "string" { return false }
+        if json_kind(spec["strict"]) != "bool" or not json_as_bool(spec["strict"]) { return false }
+        let name = json_as_str(spec["name"])
+        if not valid_name(name) or json_has(names, name) or not schema.valid(spec["parameters"]) { return false }
+        names = json_set(names, name, json_bool(true))
+    }
+    return true
+}
+
+fn messages_for(system: str, prompt: str) -> json {
+    let messages = json_push(json_array(), llm.message("system", system))
+    return json_push(messages, llm.message("user", prompt))
+}
+
+fn initial_error(messages: json, tools: json, budget: int) -> str {
+    if json_kind(messages) != "array" or json_len(messages) == 0 { return "Invalid conversation" }
+    if budget < 1 or budget > 32 { return "Tool budget must be 1..32" }
+    if not valid_tools(tools) { return "Invalid or duplicate tool definition" }
+    return ""
+}
+
+fn start(connection: llm.Client, system: str, prompt: str, tools: json, budget: int) -> Step {
+    return start_chat(connection, messages_for(system, prompt), tools, budget)
+}
+
+fn start_chat(connection: llm.Client, messages: json, tools: json, budget: int) -> Step {
+    let error = initial_error(messages, tools, budget)
+    if error != "" { return rejected(0, error, json_null()) }
+    return advance(connection, Session(tools, messages, json_object(), budget))
+}
+
+fn output_error(step: Step, output: str) -> str {
+    if not step.ok or step.done { return "No pending tool call" }
+    if len(output) > 16384 { return "Tool result exceeds 16384 characters" }
+    return ""
+}
+
+fn with_result(step: Step, output: str) -> Session {
+    let result = json_set(llm.message("tool", output), "tool_call_id", json_string(step.call_id))
+    let state = step.session
+    return Session(state.tools, json_push(state.messages, result), state.seen, state.remaining)
+}
+
+fn respond(connection: llm.Client, step: Step, output: str) -> Step {
+    let error = output_error(step, output)
+    if error != "" { return rejected(0, error, json_null()) }
+    return advance(connection, with_result(step, output))
+}
+
+fn options(state: Session) -> json {
+    let body = json_set(json_object(), "tools", state.tools)
+    return json_set(body, "parallel_tool_calls", json_bool(false))
+}
+
+fn advance(connection: llm.Client, state: Session) -> Step {
+    return interpret(state, llm.exchange(connection, state.messages, options(state)))
+}
+
+struct Task {
+    request: jobs.Request
+    session: Session
+}
+
+struct Progress {
+    ready: bool
+    step: Step
+}
+
+fn enqueue(connection: llm.Client, state: Session) -> Task {
+    return Task(jobs.begin(connection, state.messages, options(state), false), state)
+}
+
+fn begin(connection: llm.Client, system: str, prompt: str, tools: json, budget: int) -> Task {
+    return begin_chat(connection, messages_for(system, prompt), tools, budget)
+}
+
+fn begin_chat(connection: llm.Client, messages: json, tools: json, budget: int) -> Task {
+    let state = Session(tools, messages, json_object(), budget)
+    let error = initial_error(messages, tools, budget)
+    if error != "" { return Task(jobs.Request(0, error), state) }
+    return enqueue(connection, state)
+}
+
+fn submit(connection: llm.Client, step: Step, output: str) -> Task {
+    let error = output_error(step, output)
+    if error != "" { return Task(jobs.Request(0, error), step.session) }
+    return enqueue(connection, with_result(step, output))
+}
+
+fn cancel(task: Task) -> bool {
+    return jobs.cancel(task.request)
+}
+
+fn poll(task: Task, wait_ms: int) -> Progress {
+    let response = jobs.poll(task.request, wait_ms)
+    if response.status == 0 and response.error == "" {
+        return Progress(false, rejected(0, "Pending", json_null()))
+    }
+    return Progress(true, interpret(task.session, llm.decode(response)))
+}
+
+fn wait(task: Task) -> Step {
+    var progress = poll(task, 250)
+    while not progress.ready { progress = poll(task, 250) }
+    return progress.step
+}
+
+fn interpret(state: Session, turn: llm.Turn) -> Step {
+    if not turn.ok { return rejected(turn.status, turn.error, turn.usage) }
+    let message = turn.message
+    let content = message["content"]
+    let calls = message["tool_calls"]
+    if json_kind(message["role"]) != "string" or json_as_str(message["role"]) != "assistant" {
+        return rejected(turn.status, "Expected assistant message", turn.usage)
+    }
+    if json_kind(message["refusal"]) != "null" { return rejected(turn.status, "Model refused request", turn.usage) }
+    if json_kind(message["function_call"]) != "null" { return rejected(turn.status, "Unexpected legacy function call", turn.usage) }
+    if turn.finish == "stop" and json_kind(calls) == "null" and json_kind(content) == "string" {
+        return Step(true, true, json_as_str(content), "", "", json_null(), "", turn.status, turn.usage, state)
+    }
+    if turn.finish != "tool_calls" or json_kind(calls) != "array" or json_len(calls) != 1 {
+        return rejected(turn.status, "Expected final text or one complete tool call", turn.usage)
+    }
+    if state.remaining <= 0 { return rejected(turn.status, "Tool budget exhausted", turn.usage) }
+    let call = calls[0]
+    if json_kind(call) != "object" or json_kind(call["type"]) != "string" or json_as_str(call["type"]) != "function" {
+        return rejected(turn.status, "Expected function call", turn.usage)
+    }
+    if json_kind(call["id"]) != "string" { return rejected(turn.status, "Missing tool call ID", turn.usage) }
+    let id = json_as_str(call["id"])
+    if len(id) > 256 or trim(id) == "" { return rejected(turn.status, "Invalid tool call ID", turn.usage) }
+    if json_has(state.seen, id) { return rejected(turn.status, "Duplicate tool call ID", turn.usage) }
+    let spec = call["function"]
+    if json_kind(spec) != "object" or json_kind(spec["name"]) != "string" or json_kind(spec["arguments"]) != "string" {
+        return rejected(turn.status, "Invalid function call", turn.usage)
+    }
+    let name = json_as_str(spec["name"])
+    let raw = json_as_str(spec["arguments"])
+    if not valid_name(name) or len(raw) > 16384 { return rejected(turn.status, "Invalid tool name or oversized arguments", turn.usage) }
+    var parameters = json_null()
+    for i in range(json_len(state.tools)) {
+        let registered = state.tools[i]["function"]
+        if json_as_str(registered["name"]) == name { parameters = registered["parameters"] }
+    }
+    if json_kind(parameters) == "null" { return rejected(turn.status, "Unknown tool", turn.usage) }
+    let arguments = json_try_parse(raw)
+    if not schema.matches(parameters, arguments) { return rejected(turn.status, "Tool arguments do not match schema", turn.usage) }
+
+    # Replay only protocol fields. Never forward provider-supplied roles or metadata.
+    if json_kind(content) != "null" and (json_kind(content) != "string" or json_len(content) > 16384) {
+        return rejected(turn.status, "Invalid or oversized tool call content", turn.usage)
+    }
+    let function = json_set(json_set(json_object(), "name", spec["name"]), "arguments", spec["arguments"])
+    var clean = json_set(json_object(), "id", call["id"])
+    clean = json_set(clean, "type", call["type"])
+    clean = json_set(clean, "function", function)
+    var assistant = json_set(json_object(), "role", json_string("assistant"))
+    assistant = json_set(assistant, "content", content)
+    assistant = json_set(assistant, "tool_calls", json_push(json_array(), clean))
+    let seen = json_set(state.seen, id, json_bool(true))
+    let next = Session(state.tools, json_push(state.messages, assistant), seen, state.remaining - 1)
+    return Step(true, false, "", "", name, arguments, id, turn.status, turn.usage, next)
+}

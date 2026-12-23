@@ -21,3 +21,17 @@ fn post_json(url: str, headers: json, body: json, timeout_ms: int) -> Response {
     let typed_headers = json_set(headers, "Content-Type", json_string("application/json"))
     return send("POST", url, typed_headers, json_dump(body), timeout_ms)
 }
+
+struct Detailed {
+    status: int
+    body: str
+    error: str
+    session_id: str
+}
+
+fn post_detailed(url: str, headers: json, body: json, timeout_ms: int) -> Detailed {
+    let typed = json_set(headers, "Content-Type", json_string("application/json"))
+    let response = http_detailed(url, typed, json_dump(body), timeout_ms)
+    return Detailed(json_as_int(response["status"]), json_as_str(response["body"]),
+                    json_as_str(response["error"]), json_as_str(response["session_id"]))
+}

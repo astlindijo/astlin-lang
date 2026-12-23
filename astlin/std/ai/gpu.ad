@@ -1,0 +1,14 @@
+import "tensor.ad" as tensor
+
+struct Product {
+    matrix: tensor.Matrix
+    backend: str
+    fallback: str
+}
+
+# Opt in to float32 Metal computation. Keep diagnostics with each result.
+fn matmul(left: tensor.Matrix, right: tensor.Matrix) -> Product {
+    assert(left.cols == right.rows)
+    let data = gpu_matmul(left.values, right.values, left.rows, left.cols, right.cols)
+    return Product(tensor.matrix(left.rows, right.cols, data), gpu_backend(), gpu_fallback())
+}

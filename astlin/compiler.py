@@ -23,7 +23,8 @@ BUILTINS = {"print", "input", "len", "int", "float", "str", "assert", "range",
             "append", "updated", "concat", "slice", "split", "join", "trim", "contains",
             "starts_with", "ends_with", "replace", "read_file", "write_file", "file_exists",
             "args", "sqrt", "pow", "abs", "min", "max", "clock", "gc_collect", "heap_bytes", "heap_objects"}
-BUILTINS |= AI_BUILTINS.keys()
+RECORD_BUILTINS = {"json_schema", "json_decode", "json_encode"}
+BUILTINS |= AI_BUILTINS.keys() | RECORD_BUILTINS
 
 
 @dataclass
@@ -478,6 +479,12 @@ class ModuleLoader:
                     node.value = exports[member.value]
                 else:
                     node.value = local.get(node.value, node.value)
+                if node.value in {"json_schema", "json_decode"} and node.children:
+                    arg = node.children[0]
+                    if arg.kind == "name":
+                        arg.kind, arg.value = "record_type", resolve_type(arg.value)
+                    elif arg.kind == "member" and arg.children[0].kind == "name":
+                        arg.kind, arg.value = "record_type", resolve_type(arg.children[0].value + "." + arg.value)
             for child in node.children:
                 visit(child)
 
@@ -727,8 +734,108 @@ class Compiler:
             return self.call(node)
         raise AssertionError(k)
 
+    def record_schema(self, name, token):
+        """Bound the expanded shape, including repeated uses of the same struct."""
+        properties = 0
+        kinds = {"int": "integer", "float": "number", "bool": "boolean", "str": "string"}
+
+        def shape(typ, depth):
+            nonlocal properties
+            if typ in kinds:
+                return {"type": kinds[typ]}
+            if is_list(typ):
+                return {"type": "array", "items": shape(element(typ), depth)}
+            if typ == "json":
+                raise AstlinError(token, "a json field has no fixed shape; use a typed struct or scalar list")
+            fields = self.records[typ].fields
+            properties += len(fields)
+            if depth > 5 or len(fields) > 64 or properties > 100:
+                raise AstlinError(token, "JSON contracts allow 5 object levels, 64 fields per object and 100 total")
+            children = {field.text: shape(child, depth + 1) for field, child in fields}
+            return {"type": "object", "properties": children, "required": list(children),
+                    "additionalProperties": False}
+
+        return shape(name, 1)
+
+    def record_call(self, name, args, token):
+        count = 2 if name == "json_decode" else 1
+        if len(args) != count:
+            raise AstlinError(token, f"{name}() expects {count} argument(s)")
+        if name == "json_encode":
+            typ, value = self.expr(args[0])
+            if typ not in self.records:
+                raise AstlinError(token, "json_encode() expects a struct value")
+            self.record_schema(typ, token)
+            return self.record_convert(typ, value, True, token.line)
+        typ = args[0].value
+        if args[0].kind != "record_type" or typ not in self.records:
+            raise AstlinError(args[0].token, f"{name}() expects a struct type as its first argument")
+        schema = self.record_schema(typ, token)
+        if name == "json_schema":
+            text = cstring(json.dumps(schema, separators=(",", ":")))
+            return self.temp("json", f"ast_json_parse({text}, {token.line})")
+        actual, value = self.expr(args[1])
+        self.require(actual, "json", args[1].token)
+        return self.record_convert(typ, value, False, token.line)
+
+    def record_convert(self, typ, value, encode, line):
+        # Conversions consume one already evaluated, rooted expression. For lists,
+        # allocate once and finish filling every element before the next GC point.
+        result_type = "json" if encode else typ
+
+        def scalar(kind, source):
+            if encode:
+                helper = "string" if kind == "str" else kind
+                extra = "" if kind in {"str", "bool"} else f", {line}"
+                return f"ast_json_{helper}({source}{extra})"
+            return f"ast_json_as_{kind}({source}, {line})"
+
+        if typ in SCALARS:
+            return self.temp(result_type, scalar(typ, value))
+        if is_list(typ):
+            kind = element(typ)
+            output, index = self.unique(), self.unique("index")
+            if not encode:
+                self.write(f"ast_json_expect({value}, AST_JARRAY, {line});")
+            length = f"{value}.len" if encode else f"{value}->as.items.len"
+            self.write(f'if ({length} > 4096) ast_fail({line}, "JSON contract list exceeds 4096 elements");')
+            if encode:
+                self.write(f"AstJson *{output} = ast_json_container(AST_JARRAY, {length}, {line});")
+                self.write(f"{output}->depth = {length} ? 1 : 0;")
+            else:
+                self.write(f"AstList {output} = {{ast_alloc((size_t){length} * sizeof({ctype(kind)}), {line}), {length}}};")
+            array = f"{output if encode else value}->as.items.values[{index}]"
+            item = f"(({ctype(kind)} *){value if encode else output}.data)[{index}]"
+            target, source = (array, item) if encode else (item, array)
+            self.write(f"for (int64_t {index} = 0; {index} < {length}; ++{index})")
+            self.write(f"    {target} = {scalar(kind, source)};")
+            self.root(result_type, output)
+            return result_type, output
+
+        fields = self.records[typ].fields
+        if encode:
+            _, obj = self.temp("json", "ast_json_object()")
+        else:
+            self.write(f"ast_json_expect({value}, AST_JOBJECT, {line});")
+            self.write(f'if ({value}->as.items.len != {len(fields)}) ast_fail({line}, "Wrong JSON object field count");')
+        parts = []
+        for key, child in fields:
+            field = f"field_{key.text}"
+            if encode:
+                _, data = self.record_convert(child, f"{value}.{field}", True, line)
+                self.write(f"{obj} = ast_json_set({obj}, {cstring(key.text)}, {data}, {line});")
+            else:
+                _, item = self.temp("json", f"ast_json_get({value}, {cstring(key.text)}, {line})")
+                _, data = self.record_convert(child, item, False, line)
+                parts.append(f".{field} = {data}")
+        if encode:
+            return "json", obj
+        return self.temp(typ, f"({ctype(typ)}){{{', '.join(parts) or '0'}}}")
+
     def call(self, node):
         name, args, t = node.value, node.children, node.token
+        if name in RECORD_BUILTINS:
+            return self.record_call(name, args, t)
         if name in self.records:
             record = self.records[name]
             if len(args) != len(record.fields):
@@ -844,8 +951,16 @@ class Compiler:
         }
         fixed.update(AI_BUILTINS)
         if name in fixed:
-            if name == "http_request":
+            if name.startswith("http_"):
                 self.features.add("http")
+                if name in ("http_begin", "http_poll", "http_cancel"):
+                    self.features.add("async")
+            elif name.startswith("gpu_"):
+                self.features.add("gpu")
+            elif name == "python_run":
+                self.features.add("python")
+            elif name in ("atomic_write", "read_snapshot"):
+                self.features.add("storage")
             params, result, helper, line = fixed[name]
             if len(args) != len(params):
                 raise AstlinError(token, f"{name}() expects {len(params)} arguments, found {len(args)}")
@@ -1114,11 +1229,18 @@ def compile_unit(source: str, filename="<source>"):
     loader.load(source, filename)
     compiler = Compiler(loader.functions, loader.records)
     body = compiler.compile()
-    runtime = '\n'.join(Path(__file__).with_name(name).read_text(encoding="utf-8")
-                        for name in ("runtime.h", "runtime_json.h", "runtime_ai.h", "runtime_http.h"))
+    headers = ["runtime.h", "runtime_json.h", "runtime_ai.h"]
+    headers.extend(f"runtime_{feature}.h" for feature in sorted(compiler.features - {"async"}))
+    if "async" in compiler.features:
+        headers.append("runtime_async.h")
+    runtime = '\n'.join(Path(__file__).with_name(name).read_text(encoding="utf-8") for name in headers)
     defines = "#define _POSIX_C_SOURCE 200809L\n"
+    if "storage" in compiler.features:
+        defines += "#ifdef __APPLE__\n#ifndef _DARWIN_C_SOURCE\n#define _DARWIN_C_SOURCE 1\n#endif\n#endif\n"
     if "http" in compiler.features:
         defines += "#define ASTLIN_HTTP 1\n"
+    if "gpu" in compiler.features:
+        defines += "#define ASTLIN_GPU 1\n"
     code = f"/* Generated by Astlin {VERSION}. */\n" + defines + f"#define AST_SOURCE {cstring(str(filename))}\n" + runtime + "\n" + body
     return code, set(loader.sources)
 
@@ -1147,10 +1269,13 @@ def build_native(generated, executable, cc="cc", sanitize=False):
     if sanitize:
         flags += ["-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
     extra = curl_flags() if "#define ASTLIN_HTTP 1\n" in generated else []
+    if sys.platform == "darwin" and "#define ASTLIN_GPU 1\n" in generated:
+        flags += ["-x", "objective-c", "-fobjc-arc", "-DASTLIN_METAL=1", "-D_DARWIN_C_SOURCE"]
+        extra += ["-framework", "Foundation", "-framework", "Metal", "-framework", "MetalPerformanceShaders"]
     result = subprocess.run([compiler, *flags, str(cfile), "-o", str(executable), "-lm", *extra],
                             capture_output=True, text=True)
     if result.returncode:
-        hint = "\nHTTP programs require libcurl development headers/libraries (e.g. libcurl4-openssl-dev on Ubuntu)." if extra else ""
+        hint = "\nHTTP programs require libcurl development headers/libraries (e.g. libcurl4-openssl-dev on Ubuntu)." if "#define ASTLIN_HTTP 1\n" in generated else ""
         raise ValueError("C backend failed:\n" + result.stderr + hint)
 
 
@@ -1197,11 +1322,31 @@ def init_project(directory, template="basic"):
     }
     if template != "basic":
         files["src/main.ad"] = (Path(__file__).parent / 'templates' / template / 'main.ad').read_text(encoding='utf-8')
+    if template in ("rag", "llm"):
         files["README.md"] = (f"# {name}\n\nAstlin {template} project. Run `astlin run`, `astlin test`, or `astlin build`.\n\n"
                               "The rag template runs real lexical BM25 retrieval offline without a model server.\n"
                               "The llm template needs libcurl and a model server. Set ASTLIN_CHAT_MODEL,\n"
                               "ASTLIN_AI_BASE_URL (default http://localhost:11434/v1), and optionally ASTLIN_AI_API_KEY.\n"
                               "No .env file is loaded automatically. Export variables in your shell.\n")
+    elif template == "agent":
+        files["tests/test_main.ad"] = (
+            'import "../src/main.ad" as app\n\n'
+            'fn main() {\n'
+            '    let hits = json_parse(app.search("extension"))\n'
+            '    assert(json_len(hits) == 1)\n'
+            '    assert(json_as_str(hits[0]["id"]) == "files")\n'
+            '}\n'
+        )
+        files["README.md"] = (
+            f"# {name}\n\nThis agent can search three built-in Astlin notes using BM25.\n\n"
+            "Install libcurl development files and run `astlin test` to check search offline.\n\n"
+            "For live answers, set `ASTLIN_CHAT_MODEL` to a model that "
+            "supports Chat Completions function calls. `ASTLIN_AI_BASE_URL` defaults to "
+            "`http://localhost:11434/v1`. Export `ASTLIN_AI_API_KEY` if needed.\n\n"
+            "Run `astlin run -- \"Which extension does Astlin use?\"`. The configured server "
+            "receives your question and search results. Each run allows up to three searches "
+            "and may incur provider charges.\n"
+        )
     for filename in files:
         if (directory / filename).exists():
             raise ValueError(f"refusing to overwrite {directory / filename}")
@@ -1289,7 +1434,7 @@ def main(argv=None):
             sub.epilog = "Pass program arguments after -- (available through args())."
     init = commands.add_parser("init", help="create a new project without overwriting existing files")
     init.add_argument("directory", nargs="?", type=Path, default=Path("."))
-    init.add_argument("--template", choices=("basic", "rag", "llm"), default="basic")
+    init.add_argument("--template", choices=("basic", "rag", "llm", "agent"), default="basic")
     tests = commands.add_parser("test", help="compile and run test_*.ad programs")
     tests.add_argument("path", nargs="?", type=Path)
     tests.add_argument("--cc", default="cc")

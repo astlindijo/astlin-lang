@@ -1,0 +1,51 @@
+import "llm.ad" as llm
+import "schema.ad" as schema
+
+struct Result {
+    ok: bool
+    value: json
+    status: int
+    error: str
+    usage: json
+}
+
+fn complete(connection: llm.Client, system: str, prompt: str, parameters: json) -> Result {
+    if not schema.valid(parameters) {
+        return Result(false, json_null(), 0, "Invalid structured output schema", json_null())
+    }
+    var spec = json_set(json_object(), "name", json_string("astlin_result"))
+    spec = json_set(spec, "strict", json_bool(true))
+    spec = json_set(spec, "schema", parameters)
+    var format = json_set(json_object(), "type", json_string("json_schema"))
+    format = json_set(format, "json_schema", spec)
+    let options = json_set(json_object(), "response_format", format)
+    var messages = json_push(json_array(), llm.message("system", system))
+    messages = json_push(messages, llm.message("user", prompt))
+    let turn = llm.exchange(connection, messages, options)
+    if not turn.ok { return Result(false, json_null(), turn.status, turn.error, turn.usage) }
+
+    # A truncated response can still parse. Only accept ordinary completed text.
+    if json_kind(turn.message["refusal"]) != "null" {
+        return Result(false, json_null(), turn.status, "Model refused structured output", turn.usage)
+    }
+    let role = turn.message["role"]
+    if json_kind(role) != "string" or json_as_str(role) != "assistant" {
+        return Result(false, json_null(), turn.status, "Expected assistant message", turn.usage)
+    }
+    if turn.finish == "length" {
+        return Result(false, json_null(), turn.status, "Structured response reached the generation limit", turn.usage)
+    }
+    if (turn.finish != "stop" or json_kind(turn.message["tool_calls"]) != "null"
+        or json_kind(turn.message["function_call"]) != "null") {
+        return Result(false, json_null(), turn.status, "Incomplete or unexpected structured response", turn.usage)
+    }
+    let content = turn.message["content"]
+    if json_kind(content) != "string" {
+        return Result(false, json_null(), turn.status, "Structured response has no text", turn.usage)
+    }
+    let value = json_try_parse(json_as_str(content))
+    if not schema.matches(parameters, value) {
+        return Result(false, json_null(), turn.status, "Response does not match schema", turn.usage)
+    }
+    return Result(true, value, turn.status, "", turn.usage)
+}

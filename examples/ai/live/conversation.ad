@@ -1,0 +1,31 @@
+import "std/ai/llm.ad" as llm
+import "std/ai/memory.ad" as memory
+import "std/ai/stream.ad" as stream
+
+# The selected file contains plaintext history. Its contents go to the configured server.
+fn main() {
+    let arguments = args()
+    if len(arguments) != 2 { fail("Pass a history path and a question") }
+    let path = arguments[0]
+    let question = arguments[1]
+    if len(question) == 0 or len(question) > 16384 { fail("Question must be 1 to 16384 characters") }
+    let history = memory.load(path)
+    if not history.ok { fail(history.error) }
+    let messages = memory.context(history, "Answer concisely.", question)
+    let request = stream.chat(llm.from_env("ASTLIN_CHAT_MODEL"), messages)
+    var answer = ""
+    while true {
+        let part = stream.next(request)
+        if not part.ok { fail(part.error) }
+        if part.done { break }
+        if len(answer) + len(part.text) > 16384 {
+            stream.cancel(request)
+            fail("Answer exceeds memory limit")
+        }
+        write_stdout(part.text)
+        answer = answer + part.text
+    }
+    print("")
+    let next_history = memory.remember(history, question, answer, 8)
+    if not memory.save(next_history, path) { fail("Unable to save conversation") }
+}

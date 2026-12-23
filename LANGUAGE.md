@@ -1,6 +1,11 @@
 # Astlin 0.3 language reference
 
-The [AI guide](AI.md) documents JSON, HTTP, chat/embeddings, RAG, and numeric APIs.
+The [AI guide](AI.md) documents JSON, HTTP, chat/embeddings, agents, structured outputs, RAG, and numeric APIs.
+
+[Conversation workflows](docs/CONVERSATIONS.md) cover streaming, concurrent agents
+and memory. `write_stdout(text: str)` writes and flushes text without adding a newline.
+The [Python](docs/PYTHON.md), [MCP](docs/MCP.md) and [GPU](docs/GPU.md) guides cover
+the optional platform integrations.
 
 ## Source and entry point
 
@@ -70,6 +75,45 @@ Structs can contain scalars, scalar lists, JSON values, and other structs. Recur
 definitions, struct lists, methods, inheritance, and record equality are not supported.
 Empty structs are allowed. Types have nominal identity: types declared in different
 modules remain distinct even when their fields match.
+
+## JSON contracts for structs
+
+```text
+import "std/ai/schema.ad" as schema
+
+struct Location { city: str }
+struct Delivery {
+    destination: Location
+    packages: list[int]
+}
+
+fn main() {
+    let shape = json_schema(Delivery)
+    let data = json_encode(Delivery(Location("Lima"), [2, 5]))
+    if schema.matches(shape, data) {
+        let delivery = json_decode(Delivery, data)
+        print(delivery.destination.city, delivery.packages)
+    }
+}
+```
+
+- `json_schema(T)` generates a closed, required-field JSON Schema for a named
+  struct. A qualified type such as `orders.Delivery` is allowed.
+- `json_encode(record)` converts a struct to an immutable JSON object. Use
+  `json_dump` if you need serialized text.
+- `json_decode(T, data)` returns a statically typed `T`. Decoding is strict.
+  Missing, extra or incorrectly typed fields trigger a runtime error. Check
+  untrusted data with `schema.matches(json_schema(T), data)` first. A successful
+  `structured.complete` using the same schema already performs that check.
+  JSON key order does not matter. No implicit string or boolean conversions occur.
+
+Supported fields include `str`, `bool`, `int`, `float`, scalar lists and nested structs.
+Integer fields require int64 integer syntax. Float fields accept any finite JSON
+number and round to float64. A dynamic `json` field cannot define a fixed shape.
+The compiler allows five object levels including the root, up to 64 fields per
+object and 100 total fields after expanding nested types. Lists are limited to
+4096 elements during validation and conversion. Provider limits may differ.
+These functions need neither a model nor libcurl.
 
 ## Modules
 
@@ -224,6 +268,7 @@ quadratic total time. List concatenation uses `concat`, not `+`.
 | `min(number, number)`, `max(number, number)` | Matching numeric types; select via `<` or `>` respectively. |
 | `sqrt(float) -> float` | Square root; negative arguments fail. |
 | `pow(float, float) -> float` | Power; reported domain/range errors and nonfinite results fail. |
+| `monotonic_ms() -> int` | Monotonic elapsed-time source in milliseconds. Only differences are meaningful. |
 | `clock() -> float` | C process CPU time in seconds, not wall-clock time. |
 | `gc_collect() -> void` | Collect unreachable managed allocations at this safe call site. |
 | `heap_bytes() -> int` | Currently allocated managed payload bytes, including uncollected garbage. |

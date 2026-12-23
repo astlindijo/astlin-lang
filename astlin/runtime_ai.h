@@ -5,6 +5,11 @@ static const char *ast_env(const char *name, int line) {
     if (!ast_valid_utf8((const unsigned char *)value, strlen(value))) ast_fail(line, "environment value is not valid UTF-8");
     return ast_copy_text(value, strlen(value), line);
 }
+static int64_t ast_monotonic_ms(int line) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) ast_fail(line, "monotonic clock unavailable");
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
 static void ast_sleep_ms(int64_t milliseconds, int line) {
     if (milliseconds < 0 || milliseconds > 60000) ast_fail(line, "sleep_ms must be between 0 and 60000");
     struct timespec delay = {(time_t)(milliseconds / 1000), (long)(milliseconds % 1000) * 1000000L};

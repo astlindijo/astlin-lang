@@ -1,12 +1,20 @@
 # Astlin 0.3: AI, LLM, and RAG applications
 
 Astlin 0.3 adds native AI application primitives and standard-library workflows. It
-can call compatible model servers, construct and persist a retrieval index, retrieve
-sources, and ask a model for a cited answer. The executable uses native C and optional
-libcurl, with no Python interpreter or provider SDK at runtime.
+can call compatible model servers, validate structured replies, run tool-calling
+agents, persist a retrieval index and ask a model for a cited answer. The native runtime
+links libcurl for network programs. The optional script bridge starts Python
+explicitly. Other AI features require no Python interpreter at runtime.
 
 The compiler still runs on Python. This is an experimental application toolkit, not
 a GPU training framework or a demonstrated replacement for Python's AI ecosystem.
+
+## Application workflows
+
+- [Stream Chat Completions, persist conversations and schedule independent agents](docs/CONVERSATIONS.md)
+- [Discover and invoke tools over MCP Streamable HTTP with JSON responses](docs/MCP.md)
+- [Exchange JSON with a trusted local Python script](docs/PYTHON.md)
+- [Accelerate matrix multiplication with Metal on macOS](docs/GPU.md)
 
 ## Start offline
 
@@ -40,7 +48,8 @@ fn main() {
 
 ## Configure a model server
 
-HTTP/LLM imports require **libcurl development headers and libraries**. On Ubuntu:
+HTTP/LLM imports require **libcurl development headers and libraries**.
+Agent and streaming imports require libcurl 7.66 or later. On Ubuntu:
 
 ```sh
 sudo apt-get install libcurl4-openssl-dev pkg-config
@@ -75,7 +84,8 @@ The client targets the documented [Chat Completions](https://platform.openai.com
 and [Embeddings](https://developers.openai.com/api/reference/resources/embeddings/methods/create)
 JSON protocols. Compatible local servers may implement subsets; see
 [Ollama's compatibility documentation](https://docs.ollama.com/api/openai-compatibility).
-No actual hosted provider or downloaded model weights were used to validate this release.
+The [triage evaluation](docs/TRIAGE.md) also ran against a cached local Qwen3 4B
+model. No hosted provider was used for that evaluation.
 
 ## Chat and embeddings
 
@@ -124,6 +134,110 @@ These result records are not a general exception mechanism.
 reordered using their integer `index` fields; duplicate/missing indexes, empty vectors,
 and inconsistent dimensions fail. The same dimension is checked across batches.
 There is no model-specific token counting or automatic truncation.
+
+## Build a tool-calling agent
+
+The agent template searches three built-in notes with BM25. Run its search test
+offline from a checkout with libcurl installed.
+
+```sh
+python3 -m astlin init my-agent --template agent
+python3 -m astlin test my-agent/tests --sanitize
+```
+
+After configuring a model that supports strict Chat Completions
+[function calls](https://developers.openai.com/api/docs/guides/function-calling),
+run the agent. The server receives your question and any search results.
+
+```sh
+python3 -m astlin run my-agent/src/main.ad -- "Which command builds a native executable?"
+```
+
+[The full template](astlin/templates/agent/main.ad) defines the local search function.
+The important part is the loop. Your application decides what to run and which
+results to send back.
+
+```text
+let fields = schema.object(["query"], ["string"])
+let tools = agent.add(json_array(), "search", "Search Astlin notes", fields)
+var step = agent.start(connection, "Use the notes as evidence.", question, tools, 3)
+while step.ok and not step.done {
+    if step.name != "search" { fail("Unexpected tool") }
+    let result = search(json_as_str(step.arguments["query"]))
+    step = agent.respond(connection, step, result)
+}
+if step.ok { print(step.text) } else { print(step.error) }
+```
+
+- Register 1–64 functions by calling `agent.add` on the previous array. Names must
+  be unique and contain 1–64 ASCII letters, digits, underscores or hyphens.
+- `agent.start` checks definitions before connecting. A budget of 1–32 limits
+  tool calls along one conversation. Three calls allow up to four model turns
+  including the final answer. HTTP retries apply separately to each turn.
+- The client requests one call at a time with `parallel_tool_calls` disabled.
+  It requires an assistant message with finish reason `tool_calls` or `stop`.
+  Unknown functions, malformed arguments, repeated call IDs, multiple simultaneous
+  calls, refusals, truncation and exhausted budgets return `ok == false`.
+- `agent.respond` appends the result using the pending call ID and continues with
+  the same history. Pass the same client and replace the old step each time.
+  Reusing an immutable step can repeat work. The budget does not enforce
+  exactly-once execution, a token limit, or a spending limit.
+- Arguments encoded as text, accompanying assistant content on a call and tool
+  output are each limited to 16,384 characters. Call IDs allow up to 256.
+  Normal JSON and HTTP limits also apply. `status` and `usage` describe the last
+  exchange. Avoid logging steps because their session contains conversation data.
+
+Treat arguments and results as untrusted. Validate resource identifiers, ranges
+and permissions in your handler. Ask for approval before sensitive actions.
+Never pass model output directly to a shell. The template exposes only read-only
+search and limits query length. A model may answer without searching.
+
+For synchronous agents that require a shared deadline and usage limits, see
+[guarded runs](docs/AGENT_LIMITS.md). The optional wrapper limits completion tokens,
+checks cumulative reported usage and rejects repeated calls with the same arguments
+in schema order. It does not guarantee a billing cap.
+
+## Extract structured data
+
+`std/ai/structured.ad` requests strict [structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
+and validates the returned JSON locally. Use a model supporting the
+`json_schema` response format.
+
+```text
+import "std/ai/llm.ad" as llm
+import "std/ai/structured.ad" as structured
+
+struct Booking {
+    city: str
+    count: int
+}
+
+fn main() {
+    let connection = llm.from_env("ASTLIN_CHAT_MODEL")
+    let shape = json_schema(Booking)
+    let result = structured.complete(connection, "Extract city and ticket count.",
+                                     "Book two tickets to Zürich.", shape)
+    if not result.ok { print(result.error); return }
+    let booking = json_decode(Booking, result.value)
+    print(booking.city, booking.count)
+}
+```
+
+The result contains `ok`, `value: json`, `status`, `error` and `usage: json`.
+Failures return a null value. A successful response requires a completed
+assistant message with finish reason `stop`, no refusal and no tool calls.
+Validation checks shape and types. Applications still need to check facts.
+
+Structured outputs and agent tools share [typed JSON contracts](LANGUAGE.md#json-contracts-for-structs).
+Generate a schema from a struct or construct a flat one with
+`schema.object(names, types)`. Nested objects and scalar arrays are supported.
+All fields are required and extra keys are rejected. Optional fields, arbitrary
+constraints, enums and arrays of objects are unsupported.
+`schema.valid(shape)` and `schema.matches(shape, value)` work offline.
+
+Try the [support triage evaluation](docs/TRIAGE.md) to measure exact matches,
+check evidence and return a failing exit status if predictions fall below a
+chosen threshold.
 
 ## Embedding RAG workflow
 
@@ -231,8 +345,8 @@ limited to less than 32 MiB and parsed input to one million values. Parsed numbe
 text is preserved, including large integer digits; int64 extraction still checks its
 range and requires integer syntax. Floating extraction can round and underflow.
 Constructed floats serialize to a short finite representation. JSON null is a value,
-not a native nullable pointer. Object insertion order is preserved; no JSON equality
-operator or JSON Schema validator is provided.
+not a native nullable pointer. Object insertion order is preserved. There is no JSON equality
+operator. The schema module supports the subset described above.
 
 Numeric operations use finite CPU float64 values and return new immutable buffers:
 
@@ -248,20 +362,26 @@ Numeric operations use finite CPU float64 values and return new immutable buffer
 `std/ai/tensor.ad` supplies `Matrix`, `matrix`, `matmul`, and `at` wrappers. Empty
 vectors/shapes have defined empty or zero-filled results; negative sizes, mismatched
 shapes, nonfinite inputs, and overflowing numeric results fail. The kernels use
-ordinary C loops and are not BLAS, PyTorch, CUDA, Metal, autograd, a tensor compiler,
-or a native transformer implementation. No relative speed claim is established.
+ordinary C loops. The separate [GPU module](docs/GPU.md) offers opt-in float32
+Metal matrix products with CPU fallback. No relative speed claim is established.
 
 ## Validation and remaining work
 
 Run `make test` and `make test-native`. The integration suite exercises JSON Unicode
 and malformed input, collection stress, numeric reference results, BM25/cosine ranking,
 index round trips, templates, HTTP timeouts/redirects/invalid UTF-8, retry counts,
-credential handling, embedding response order, and an end-to-end mock-provider RAG flow.
+credential handling, embedding response order, structured replies, multi-turn tool
+calls, budget exhaustion, and an end-to-end mock-provider RAG flow.
 Tests need local listening sockets; a restrictive execution sandbox may require an
 approved local-server test run. Hosted-provider behavior and answer quality still
 need evaluation on your own models and documents.
 
-Future work includes async/concurrent I/O, SSE streaming, provider tool calls, tokenizer
-integration, model-specific limits, persistent/ANN indexes, hybrid reranking, structured
-output schemas, grounded-answer evaluations, Python/ONNX interoperability, GPU backends,
-autograd, mature debugging/editor tools, and larger real application benchmarks.
+The test suite also exercises concurrent agent conversations, incremental SSE,
+private history snapshots, MCP session handling, trusted Python subprocesses and
+matrix fallback. Set `ASTLIN_REQUIRE_METAL=1` on a supported Mac to require Metal
+execution during testing.
+
+Future work includes parallel calls within one model turn, tokenizer integration,
+model-specific limits, persistent/ANN indexes, hybrid reranking, optional
+schema fields, grounded-answer evaluations, ONNX integration, additional GPU kernels,
+autograd, debugging/editor tools and larger real application benchmarks.

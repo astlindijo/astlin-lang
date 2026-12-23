@@ -9,13 +9,44 @@
 [![Astlin CI](https://github.com/astlindijo/astlin-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/astlindijo/astlin-lang/actions/workflows/ci.yml)
 
 Development version **0.3.0** adds typed JSON, optional native HTTP, chat/embedding
-clients, offline BM25, vector retrieval, source-bearing RAG pipelines, and CPU numeric
-kernels. It builds on the compiler, collector, modules, structs, project tools, and
+clients, tool-calling agents, validated structured outputs, offline BM25, vector
+retrieval, source-bearing RAG pipelines, and CPU numeric kernels. It builds on
+the compiler, collector, modules, structs, project tools, and
 VS Code syntax support introduced in 0.2. The compiler uses Python's standard library;
-compiled programs run independently of Python. HTTP programs additionally link libcurl.
+compiled programs run independently of Python unless they use the optional Python
+bridge. HTTP programs additionally link libcurl.
 
 See [AI.md](AI.md) for the complete AI guide, API contracts, and current limits.
 The published 0.2.0 release remains available; these 0.3 changes are a development update.
+
+## AI application guide
+
+| Goal | Start here |
+| --- | --- |
+| Generate a model schema from a struct | [Typed JSON contracts](LANGUAGE.md#json-contracts-for-structs) |
+| Evaluate a model against labeled examples | [Support ticket triage](docs/TRIAGE.md) |
+| Limit agent time, calls and reported token usage | [Guarded runs](docs/AGENT_LIMITS.md) |
+| Stream text and save conversation history | [Live conversation](docs/CONVERSATIONS.md) |
+| Run multiple agents concurrently | [Concurrent requests](docs/CONVERSATIONS.md#run-independent-agents-concurrently) |
+| Discover and call MCP tools | [MCP over HTTP](docs/MCP.md) |
+| Call a trusted local Python script | [Python bridge](docs/PYTHON.md) |
+| Multiply matrices on an Apple GPU | [Metal and CPU fallback](docs/GPU.md) |
+
+## Build a search agent
+
+```sh
+python3 -m astlin init my-agent --template agent
+python3 -m astlin test my-agent/tests --sanitize
+```
+
+The generated project includes a local search tool and an offline test. It needs
+libcurl 7.66 or later. For live answers, [configure a compatible model](AI.md#configure-a-model-server)
+and run `python3 -m astlin run my-agent/src/main.ad -- "Which extension does Astlin use?"`.
+The model receives the question and search results. The application validates
+each request and allows up to three searches.
+
+See the [agent loop](AI.md#build-a-tool-calling-agent) and
+[structured data extraction example](AI.md#extract-structured-data).
 
 ## Try AI features offline
 
@@ -136,7 +167,8 @@ define their own `main` functions.
 | --- | --- |
 | Types | `int`, `float`, `bool`, `str`, homogeneous scalar lists, immutable structs |
 | AI data | First-class immutable `json`, Unicode chunks, versioned retrieval indexes |
-| AI clients | Optional libcurl HTTP, non-streaming chat, indexed/batched embeddings, structured results |
+| AI clients | Optional libcurl HTTP, chat, streamed text, indexed/batched embeddings |
+| Agents | Bounded tool calls, local argument validation, structured JSON outputs |
 | Retrieval | Exact cosine top-k, offline BM25, model checks, source context and persistence |
 | Numeric kernels | Float64 dot/norm/cosine, stable softmax/top-k, row-major matrix multiplication |
 | Bindings | Inferred locals, `let` for immutable bindings, `var` for reassignment |
@@ -232,18 +264,20 @@ are future work. The extension has not been published or installed automatically
 - `astlin/compiler.py`: source loading, syntax, checking, code generation, CLI.
 - `astlin/runtime.h`: collector, checked operations, strings, lists, I/O, math.
 - `astlin/runtime_json.h`, `runtime_ai.h`, `runtime_http.h`: data, numeric/retrieval kernels, optional transport.
-- `astlin/std/ai/`: HTTP, LLM, RAG, end-to-end pipeline, and matrix modules.
+- `astlin/runtime_async.h`, `runtime_storage.h`, `runtime_gpu.h`, `runtime_python.h` implement optional native capabilities.
+- `astlin/std/ai/` contains agent, streaming, memory, MCP, Python, RAG and matrix modules.
 - `astlin/std/`: reusable library modules written in Astlin.
 - `tools/build_backend.py`: dependency-free distribution builder.
 - `tests/`: static checks, native integration, CLI, and runtime tests.
 
-AI limits include no GPU/autograd, native model training, async, streamed chat, ANN
-database, or provider tool-call execution. The kernels are ordinary CPU loops;
-no superiority over established AI frameworks has been demonstrated.
+GPU support covers explicit Apple Metal matrix multiplication. Native model
+training, autograd and ANN indexing remain open. Agents run concurrent network
+requests with application-controlled tool execution. No performance advantage
+over established AI frameworks has been demonstrated.
 
 Other limits include one-dimensional scalar lists, immutable positional structs,
 no recursive struct types, no module re-exports, no closures, exceptions, interfaces,
-user generics, async, threads, dictionaries, binary-file API, or foreign-function API.
+user generics, language-level async/await, threads, dictionaries, binary-file API, or foreign-function API.
 There is no language package registry, formatter, language server, or debugger
 integration yet. Integer values are fixed-width and numeric mixing is explicit.
 The syntax and APIs remain experimental; compatibility between releases is not guaranteed.

@@ -345,7 +345,9 @@ class ModelHandler(http.server.BaseHTTPRequestHandler):
             self.respond(200, b'not JSON')
             return
         if self.path == '/v1/chat/completions':
-            if model == 'wrong-schema':
+            if getattr(self.server, 'replies', None):
+                self.respond(200, self.server.replies.pop(0))
+            elif model == 'wrong-schema':
                 self.respond(200, {'choices': [None]})
             else:
                 self.respond(200, {'choices': [{'message': {'content': 'Astlin uses .ad [language]'}}], 'usage': {'total_tokens': 12}})

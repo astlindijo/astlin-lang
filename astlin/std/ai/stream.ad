@@ -1,0 +1,64 @@
+import "llm.ad" as llm
+import "async.ad" as jobs
+
+struct Delta {
+    ok: bool
+    done: bool
+    text: str
+    error: str
+}
+
+fn start(connection: llm.Client, system: str, prompt: str) -> jobs.Request {
+    let initial = json_push(json_array(), llm.message("system", system))
+    return chat(connection, json_push(initial, llm.message("user", prompt)))
+}
+
+fn chat(connection: llm.Client, messages: json) -> jobs.Request {
+    return jobs.begin(connection, messages, json_object(), true)
+}
+
+fn cancel(request: jobs.Request) -> bool {
+    return jobs.cancel(request)
+}
+
+fn failed(request: jobs.Request, error: str) -> Delta {
+    cancel(request)
+    return Delta(false, true, "", error)
+}
+
+fn next(request: jobs.Request) -> Delta {
+    while true {
+        let response = jobs.poll(request, 250)
+        if response.error != "" { return failed(request, response.error) }
+        if response.status == 0 { continue }
+        if response.status < 200 or response.status >= 300 {
+            return failed(request, "Stream request failed (HTTP " + str(response.status) + ")")
+        }
+        if response.body == "[DONE]" {
+            cancel(request)
+            return Delta(true, true, "", "")
+        }
+        let chunk = json_try_parse(response.body)
+        if json_kind(chunk) != "object" or json_kind(chunk["choices"]) != "array" or json_has(chunk, "error") {
+            return failed(request, "Invalid stream event")
+        }
+        let choices = chunk["choices"]
+        if json_len(choices) == 0 and json_kind(chunk["usage"]) == "object" { continue }
+        if json_len(choices) != 1 or json_kind(choices[0]) != "object" { return failed(request, "Invalid stream choice") }
+        let choice = choices[0]
+        let finish = choice["finish_reason"]
+        if json_kind(finish) != "null" and (json_kind(finish) != "string" or json_as_str(finish) != "stop") {
+            return failed(request, "Unexpected stream finish reason")
+        }
+        let delta = choice["delta"]
+        if (json_kind(delta) != "object" or json_kind(delta["tool_calls"]) != "null"
+            or json_kind(delta["function_call"]) != "null" or json_kind(delta["refusal"]) != "null") {
+            return failed(request, "Expected text delta")
+        }
+        let content = delta["content"]
+        if json_kind(content) == "null" { continue }
+        if json_kind(content) != "string" { return failed(request, "Invalid stream text") }
+        return Delta(true, false, json_as_str(content), "")
+    }
+    return failed(request, "Incomplete stream")
+}

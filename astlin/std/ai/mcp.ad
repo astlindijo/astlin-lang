@@ -1,0 +1,138 @@
+# JSON-response subset of MCP Streamable HTTP. Always continue with the latest session.
+import "http.ad" as http
+
+struct Session {
+    url: str
+    timeout_ms: int
+    version: str
+    session_id: str
+    next_id: int
+}
+
+struct Result {
+    ok: bool
+    session: Session
+    value: json
+    status: int
+    error: str
+}
+
+fn failure(state: Session, status: int, error: str) -> Result {
+    return Result(false, state, json_null(), status, error)
+}
+
+fn endpoint(url: str) -> bool {
+    if contains(url, "\r") or contains(url, "\n") or contains(url, "@") or contains(url, "#") { return false }
+    if starts_with(url, "https://") {
+        return len(url) > 8 and not contains("/?", slice(url, 8, 9))
+    }
+    for prefix in ["http://localhost", "http://127.0.0.1", "http://[::1]"] {
+        if url == prefix or starts_with(url, prefix + "/") or starts_with(url, prefix + ":") { return true }
+    }
+    return false
+}
+
+fn post(state: Session, method: str, params: json) -> http.Detailed {
+    var headers = json_set(json_object(), "Accept", json_string("application/json, text/event-stream"))
+    if state.version != "" { headers = json_set(headers, "MCP-Protocol-Version", json_string(state.version)) }
+    if state.session_id != "" { headers = json_set(headers, "Mcp-Session-Id", json_string(state.session_id)) }
+    var body = json_set(json_object(), "jsonrpc", json_string("2.0"))
+    body = json_set(body, "method", json_string(method))
+    if method != "notifications/initialized" {
+        body = json_set(body, "id", json_int(state.next_id))
+        body = json_set(body, "params", params)
+    }
+    return http.post_detailed(state.url, headers, body, state.timeout_ms)
+}
+
+fn decode(response: http.Detailed, id: int) -> json {
+    if response.error != "" or response.status != 200 { return json_null() }
+    let data = json_try_parse(response.body)
+    if json_kind(data) != "object" or json_has(data, "error") or json_has(data, "method") { return json_null() }
+    if json_kind(data["jsonrpc"]) != "string" or json_as_str(data["jsonrpc"]) != "2.0" { return json_null() }
+    if not json_is_int(data["id"]) or json_as_int(data["id"]) != id { return json_null() }
+    if json_kind(data["result"]) != "object" { return json_null() }
+    return data["result"]
+}
+
+fn connect(url: str, timeout_ms: int) -> Result {
+    let initial = Session(url, timeout_ms, "", "", 1)
+    if not endpoint(url) or timeout_ms < 1 or timeout_ms > 300000 {
+        return failure(initial, 0, "Invalid MCP endpoint or timeout")
+    }
+    let info = json_set(json_set(json_object(), "name", json_string("Astlin")), "version", json_string("0.3.0"))
+    var params = json_set(json_object(), "protocolVersion", json_string("2025-11-25"))
+    params = json_set(params, "capabilities", json_object())
+    params = json_set(params, "clientInfo", info)
+    let response = post(initial, "initialize", params)
+    let data = decode(response, 1)
+    if json_kind(data) != "object" or json_kind(data["protocolVersion"]) != "string" {
+        return failure(initial, response.status, "MCP initialization failed")
+    }
+    let version = json_as_str(data["protocolVersion"])
+    if version != "2025-11-25" and version != "2025-06-18" and version != "2025-03-26" {
+        return failure(initial, response.status, "Unsupported MCP version")
+    }
+    let server = data["serverInfo"]
+    if json_kind(server) != "object" or json_kind(server["name"]) != "string" or json_kind(server["version"]) != "string" {
+        return failure(initial, response.status, "Missing MCP server identity")
+    }
+    if json_kind(data["capabilities"]) != "object" or json_kind(data["capabilities"]["tools"]) != "object" {
+        return failure(initial, response.status, "Server does not advertise MCP tools")
+    }
+    let state = Session(url, timeout_ms, version, response.session_id, 2)
+    let ack = post(state, "notifications/initialized", json_object())
+    if ack.error != "" or ack.status != 202 or ack.body != "" {
+        return failure(initial, ack.status, "MCP initialization notification failed")
+    }
+    return Result(true, state, data, response.status, "")
+}
+
+fn request(state: Session, method: str, params: json) -> Result {
+    if state.version == "" { return failure(state, 0, "MCP session is not initialized") }
+    let response = post(state, method, params)
+    let next = Session(state.url, state.timeout_ms, state.version, state.session_id, state.next_id + 1)
+    let data = decode(response, state.next_id)
+    if json_kind(data) != "object" { return failure(next, response.status, "MCP request failed or invalid JSON-RPC reply") }
+    return Result(true, next, data, response.status, "")
+}
+
+fn tools(state: Session, cursor: str) -> Result {
+    var params = json_object()
+    if cursor != "" { params = json_set(params, "cursor", json_string(cursor)) }
+    let reply = request(state, "tools/list", params)
+    if not reply.ok { return reply }
+    let items = reply.value["tools"]
+    let invalid = failure(reply.session, reply.status, "Invalid MCP tool list")
+    if json_kind(items) != "array" { return invalid }
+    if json_has(reply.value, "nextCursor") and json_kind(reply.value["nextCursor"]) != "string" { return invalid }
+    for i in range(json_len(items)) {
+        let item = items[i]
+        if json_kind(item) != "object" or json_kind(item["name"]) != "string" or json_as_str(item["name"]) == "" { return invalid }
+        let spec = item["inputSchema"]
+        if json_kind(spec) != "object" or json_kind(spec["type"]) != "string" or json_as_str(spec["type"]) != "object" { return invalid }
+    }
+    return reply
+}
+
+# The caller chooses the tool and enforces authorization and argument policy.
+fn call(state: Session, name: str, arguments: json) -> Result {
+    if trim(name) == "" or json_kind(arguments) != "object" { return failure(state, 0, "Invalid MCP tool or arguments") }
+    var params = json_set(json_object(), "name", json_string(name))
+    params = json_set(params, "arguments", arguments)
+    let reply = request(state, "tools/call", params)
+    if not reply.ok { return reply }
+    let data = reply.value
+    if json_has(data, "isError") and (json_kind(data["isError"]) != "bool" or json_as_bool(data["isError"])) {
+        return failure(reply.session, reply.status, "MCP tool execution failed")
+    }
+    let content = data["content"]
+    let invalid = failure(reply.session, reply.status, "Invalid MCP tool content")
+    if json_kind(content) != "array" { return invalid }
+    for i in range(json_len(content)) {
+        let block = content[i]
+        if json_kind(block) != "object" or json_kind(block["type"]) != "string" { return invalid }
+        if json_as_str(block["type"]) == "text" and json_kind(block["text"]) != "string" { return invalid }
+    }
+    return reply
+}

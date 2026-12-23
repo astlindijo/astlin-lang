@@ -1,0 +1,30 @@
+import "llm.ad" as llm
+import "http.ad" as http
+
+struct Request {
+    id: int
+    error: str
+}
+
+fn begin(connection: llm.Client, messages: json, options: json, streaming: bool) -> Request {
+    if json_kind(messages) != "array" or json_kind(options) != "object" { return Request(0, "Invalid chat request") }
+    var headers = llm.headers_for(connection)
+    if json_kind(headers) == "null" { return Request(0, "Missing API key") }
+    if streaming { headers = json_set(headers, "Accept", json_string("text/event-stream")) }
+    var body = json_set(options, "model", json_string(connection.model))
+    body = json_set(body, "messages", messages)
+    body = json_set(body, "stream", json_bool(streaming))
+    let id = http_begin(connection.base_url + "/chat/completions", headers, json_dump(body), connection.timeout_ms, streaming)
+    if id == 0 { return Request(0, "Unable to queue request (limit 16)") }
+    return Request(id, "")
+}
+
+fn poll(request: Request, wait_ms: int) -> http.Response {
+    if request.error != "" { return http.Response(0, "", request.error) }
+    let response = http_poll(request.id, wait_ms)
+    return http.Response(json_as_int(response["status"]), json_as_str(response["body"]), json_as_str(response["error"]))
+}
+
+fn cancel(request: Request) -> bool {
+    return http_cancel(request.id)
+}

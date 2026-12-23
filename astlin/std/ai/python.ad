@@ -1,0 +1,12 @@
+# Pass only trusted, absolute interpreter and script paths.
+struct Result {
+    ok: bool
+    value: json
+    error: str
+}
+
+fn run(interpreter: str, script: str, payload: json, timeout_ms: int) -> Result {
+    let response = python_run(interpreter, script, payload, timeout_ms)
+    let error = json_as_str(response["error"])
+    return Result(error == "", response["value"], error)
+}

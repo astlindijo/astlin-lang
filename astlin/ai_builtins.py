@@ -3,6 +3,7 @@
 # parameters, result, C helper, whether to append the source line
 AI_BUILTINS = {
     'env': (['str'], 'str', 'ast_env', True),
+    'monotonic_ms': ([], 'int', 'ast_monotonic_ms', True),
     'sleep_ms': (['int'], 'void', 'ast_sleep_ms', True),
     'fail': (['str'], 'void', 'ast_user_fail', True),
     'json_null': ([], 'json', 'ast_json_null', False),
@@ -41,5 +42,16 @@ AI_BUILTINS = {
     'rag_index': (['list[str]', 'list[str]', 'list[str]', 'json'], 'json', 'ast_rag_index', True),
     'rag_search': (['json', 'list[float]', 'int'], 'json', 'ast_rag_search', True),
     'rag_lexical': (['list[str]', 'list[str]', 'list[str]', 'str', 'int'], 'json', 'ast_rag_lexical', True),
+    'python_run': (['str', 'str', 'json', 'int'], 'json', 'ast_python_run', True),
+    'gpu_matmul': (['list[float]', 'list[float]', 'int', 'int', 'int'], 'list[float]', 'ast_gpu_matmul', True),
+    'gpu_backend': ([], 'str', 'ast_gpu_backend', False),
+    'gpu_fallback': ([], 'str', 'ast_gpu_fallback', False),
+    'read_snapshot': (['str'], 'json', 'ast_read_snapshot', True),
+    'write_stdout': (['str'], 'void', 'ast_write_stdout', True),
+    'atomic_write': (['str', 'str'], 'bool', 'ast_atomic_write', True),
+    'http_begin': (['str', 'json', 'str', 'int', 'bool'], 'int', 'ast_http_begin', True),
+    'http_poll': (['int', 'int'], 'json', 'ast_http_poll', True),
+    'http_cancel': (['int'], 'bool', 'ast_http_cancel', False),
+    'http_detailed': (['str', 'json', 'str', 'int'], 'json', 'ast_http_detailed', True),
     'http_request': (['str', 'str', 'json', 'str', 'int'], 'json', 'ast_http_request', True),
 }

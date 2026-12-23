@@ -41,13 +41,21 @@ fn from_env(model_variable: str) -> Client {
     return client(base, model, key_variable)
 }
 
-fn request(connection: Client, path: str, body: json) -> http.Response {
-    if connection.attempts < 1 or connection.attempts > 5 { fail("AI attempts must be 1..5") }
-    var headers = json_object()
+fn headers_for(connection: Client) -> json {
+    var headers = json_set(json_object(), "Content-Type", json_string("application/json"))
     if connection.key_env != "" {
         let key = env(connection.key_env)
-        if key == "" { return http.Response(0, "", "Missing API key environment variable: " + connection.key_env) }
+        if key == "" { return json_null() }
         headers = json_set(headers, "Authorization", json_string("Bearer " + key))
+    }
+    return headers
+}
+
+fn request(connection: Client, path: str, body: json) -> http.Response {
+    if connection.attempts < 1 or connection.attempts > 5 { fail("AI attempts must be 1..5") }
+    let headers = headers_for(connection)
+    if json_kind(headers) == "null" {
+        return http.Response(0, "", "Missing API key environment variable: " + connection.key_env)
     }
     var response = http.Response(0, "", "Request was not attempted")
     for attempt in range(connection.attempts) {
@@ -65,29 +73,56 @@ fn message(role: str, content: str) -> json {
     return value
 }
 
-fn chat(connection: Client, messages: json) -> Completion {
-    if json_kind(messages) != "array" { return Completion(false, "", 0, "Messages must be a JSON array", json_null()) }
-    var body = json_set(json_object(), "model", json_string(connection.model))
+struct Turn {
+    ok: bool
+    message: json
+    status: int
+    error: str
+    usage: json
+    finish: str
+}
+
+fn problem(status: int, error: str) -> Turn {
+    return Turn(false, json_null(), status, error, json_null(), "")
+}
+
+# Core request fields always override options.
+fn exchange(connection: Client, messages: json, options: json) -> Turn {
+    if json_kind(options) != "object" { return problem(0, "Chat options must be a JSON object") }
+    if json_kind(messages) != "array" { return problem(0, "Messages must be a JSON array") }
+    var body = json_set(options, "model", json_string(connection.model))
     body = json_set(body, "messages", messages)
     body = json_set(body, "stream", json_bool(false))
     let response = request(connection, "/chat/completions", body)
+    return decode(response)
+}
+
+fn decode(response: http.Response) -> Turn {
     if not http.ok(response) {
         var error = "Chat request failed (HTTP " + str(response.status) + ")"
         if response.error != "" { error = error + ": " + response.error }
-        return Completion(false, "", response.status, error, json_null())
+        return problem(response.status, error)
     }
     let data = json_try_parse(response.body)
-    if json_kind(data) != "object" { return Completion(false, "", response.status, "Invalid chat response JSON", json_null()) }
+    if json_kind(data) != "object" { return problem(response.status, "Invalid chat response JSON") }
     let choices = data["choices"]
-    if json_kind(choices) != "array" { return Completion(false, "", response.status, "Chat response is missing choices", json_null()) }
-    if json_len(choices) == 0 { return Completion(false, "", response.status, "Chat response has no choices", json_null()) }
+    if json_kind(choices) != "array" { return problem(response.status, "Chat response is missing choices") }
+    if json_len(choices) == 0 { return problem(response.status, "Chat response has no choices") }
     let first = choices[0]
-    if json_kind(first) != "object" { return Completion(false, "", response.status, "Invalid chat choice", json_null()) }
+    if json_kind(first) != "object" { return problem(response.status, "Invalid chat choice") }
     let answer = first["message"]
-    if json_kind(answer) != "object" { return Completion(false, "", response.status, "Chat response is missing message", json_null()) }
-    let content = answer["content"]
-    if json_kind(content) != "string" { return Completion(false, "", response.status, "Chat response has no text content", json_null()) }
-    return Completion(true, json_as_str(content), response.status, "", data["usage"])
+    if json_kind(answer) != "object" { return problem(response.status, "Chat response is missing message") }
+    var finish = ""
+    if json_kind(first["finish_reason"]) == "string" { finish = json_as_str(first["finish_reason"]) }
+    return Turn(true, answer, response.status, "", data["usage"], finish)
+}
+
+fn chat(connection: Client, messages: json) -> Completion {
+    let turn = exchange(connection, messages, json_object())
+    if not turn.ok { return Completion(false, "", turn.status, turn.error, json_null()) }
+    let content = turn.message["content"]
+    if json_kind(content) != "string" { return Completion(false, "", turn.status, "Chat response has no text content", json_null()) }
+    return Completion(true, json_as_str(content), turn.status, "", turn.usage)
 }
 
 fn complete(connection: Client, system: str, prompt: str) -> Completion {

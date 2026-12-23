@@ -346,6 +346,9 @@ static void ast_print_float(double value) {
     fputs(out, stdout);
 }
 static void ast_print_bool(bool value) { fputs(value ? "true" : "false", stdout); }
+static void ast_write_stdout(const char *value, int line) {
+    if (fputs(value, stdout) == EOF || fflush(stdout)) ast_fail(line, "could not write to stdout");
+}
 static void ast_print_str(const char *value) { fputs(value, stdout); }
 enum { AST_INT, AST_FLOAT, AST_BOOL, AST_STR };
 static void ast_print_list(AstList list, int kind) {

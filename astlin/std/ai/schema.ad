@@ -1,0 +1,89 @@
+# Closed objects with required fields and scalar lists. Unsupported constraints fail closed.
+fn supported(kind: str) -> bool {
+    return kind == "string" or kind == "integer" or kind == "number" or kind == "boolean"
+}
+
+# Return JSON null for an invalid definition.
+fn object(names: list[str], types: list[str]) -> json {
+    if len(names) != len(types) or len(names) > 64 { return json_null() }
+    var properties = json_object()
+    for i in range(len(names)) {
+        if not supported(types[i]) or json_has(properties, names[i]) { return json_null() }
+        let field = json_set(json_object(), "type", json_string(types[i]))
+        properties = json_set(properties, names[i], field)
+    }
+    var spec = json_set(json_object(), "type", json_string("object"))
+    spec = json_set(spec, "properties", properties)
+    spec = json_set(spec, "required", json_from_strings(names))
+    return json_set(spec, "additionalProperties", json_bool(false))
+}
+
+fn scalar_matches(kind: str, value: json) -> bool {
+    if kind == "integer" { return json_is_int(value) }
+    if kind == "boolean" { return json_kind(value) == "bool" }
+    return json_kind(value) == kind
+}
+
+fn array_field(field: json, value: json, matching: bool) -> bool {
+    if json_kind(field) != "object" or json_len(field) != 2 { return false }
+    let items = field["items"]
+    if json_kind(items) != "object" or json_len(items) != 1 { return false }
+    if json_kind(items["type"]) != "string" { return false }
+    let kind = json_as_str(items["type"])
+    if not supported(kind) { return false }
+    if not matching { return true }
+    if json_kind(value) != "array" or json_len(value) > 4096 { return false }
+    for i in range(json_len(value)) {
+        if not scalar_matches(kind, value[i]) { return false }
+    }
+    return true
+}
+
+# Return the remaining property budget, or -1 on any invalid shape or value.
+# Check both in one pass so an untrusted schema never drives unchecked indexing.
+fn check_object(spec: json, value: json, matching: bool, depth: int, budget: int) -> int {
+    if depth < 1 or depth > 5 or budget < 0 { return -1 }
+    if json_kind(spec) != "object" or json_len(spec) != 4 { return -1 }
+    if json_kind(spec["type"]) != "string" or json_as_str(spec["type"]) != "object" { return -1 }
+    let extra = spec["additionalProperties"]
+    if json_kind(extra) != "bool" or json_as_bool(extra) { return -1 }
+    let required = spec["required"]
+    let properties = spec["properties"]
+    if json_kind(required) != "array" or json_kind(properties) != "object" { return -1 }
+    let count = json_len(required)
+    if count > 64 or count > budget or count != json_len(properties) { return -1 }
+    if matching and (json_kind(value) != "object" or json_len(value) != count) { return -1 }
+
+    # Equal counts plus unique required names ensure every field is checked.
+    var remaining = budget - count
+    var seen = json_object()
+    for i in range(count) {
+        if json_kind(required[i]) != "string" { return -1 }
+        let name = json_as_str(required[i])
+        if json_has(seen, name) { return -1 }
+        seen = json_set(seen, name, json_bool(true))
+        let field = properties[name]
+        if json_kind(field) != "object" or json_kind(field["type"]) != "string" { return -1 }
+        let kind = json_as_str(field["type"])
+        var item = json_null()
+        if matching { item = value[name] }
+        if kind == "object" {
+            remaining = check_object(field, item, matching, depth + 1, remaining)
+            if remaining < 0 { return -1 }
+        } else if kind == "array" {
+            if not array_field(field, item, matching) { return -1 }
+        } else {
+            if json_len(field) != 1 or not supported(kind) { return -1 }
+            if matching and not scalar_matches(kind, item) { return -1 }
+        }
+    }
+    return remaining
+}
+
+fn valid(spec: json) -> bool {
+    return check_object(spec, json_null(), false, 1, 100) >= 0
+}
+
+fn matches(spec: json, value: json) -> bool {
+    return check_object(spec, value, true, 1, 100) >= 0
+}

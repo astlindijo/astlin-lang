@@ -1,0 +1,124 @@
+import "agent.ad" as agent
+import "llm.ad" as llm
+
+struct Limits {
+    tool_calls: int
+    timeout_ms: int
+    completion_tokens: int
+    total_tokens: int
+}
+
+struct Run {
+    client: llm.Client
+    limits: Limits
+    step: agent.Step
+    started: int
+    turns: int
+    tokens: int
+    calls: json
+}
+
+fn remaining_ms(run: Run) -> int {
+    if run.limits.timeout_ms <= 0 { return 0 }
+    return max(0, run.limits.timeout_ms - (monotonic_ms() - run.started))
+}
+
+# Safe for operational logs. The full Run includes prompts and tool data.
+fn summary(run: Run) -> json {
+    var data = json_set(json_object(), "turns", json_int(run.turns))
+    data = json_set(data, "calls", json_int(json_len(run.calls)))
+    data = json_set(data, "tokens", json_int(run.tokens))
+    data = json_set(data, "elapsed_ms", json_int(monotonic_ms() - run.started))
+    data = json_set(data, "status", json_int(run.step.status))
+    data = json_set(data, "ok", json_bool(run.step.ok))
+    return json_set(data, "done", json_bool(run.step.done))
+}
+
+fn stop(run: Run, error: str, status: int) -> Run {
+    let denied = agent.rejected(status, error, json_null())
+    return Run(run.client, run.limits, denied, run.started, run.turns, run.tokens, run.calls)
+}
+
+# Read the required total and cross-check optional breakdowns without adding untrusted integers.
+fn usage_count(usage: json, cap: int) -> int {
+    if json_kind(usage) != "object" or not json_is_int(usage["total_tokens"]) { return 0 }
+    let total = json_as_int(usage["total_tokens"])
+    if total <= 0 { return 0 }
+    var expected = -1
+    if json_has(usage, "prompt_tokens") {
+        if not json_is_int(usage["prompt_tokens"]) { return 0 }
+        let prompt = json_as_int(usage["prompt_tokens"])
+        if prompt < 0 or prompt > total { return 0 }
+        expected = total - prompt
+        if expected > cap { return 0 }
+    }
+    if json_has(usage, "completion_tokens") {
+        if not json_is_int(usage["completion_tokens"]) { return 0 }
+        let count = json_as_int(usage["completion_tokens"])
+        if count < 0 or count > total or count > cap or (expected >= 0 and count != expected) { return 0 }
+    }
+    return total
+}
+
+# Compare parsed arguments in the tool schema's field order, independent of call ID.
+fn call_key(step: agent.Step) -> str {
+    let tools = step.session.tools
+    for i in range(json_len(tools)) {
+        let spec = tools[i]["function"]
+        if json_as_str(spec["name"]) == step.name {
+            let fields = spec["parameters"]["required"]
+            var values = json_array()
+            for j in range(json_len(fields)) {
+                values = json_push(values, step.arguments[json_as_str(fields[j])])
+            }
+            return step.name + json_dump(values)
+        }
+    }
+    return ""
+}
+
+fn advance(run: Run, state: agent.Session) -> Run {
+    let available = run.limits.total_tokens - run.tokens
+    if available <= 0 { return stop(run, "Token budget exhausted", 0) }
+    let cap = min(available, run.limits.completion_tokens)
+    let options = json_set(agent.options(state), "max_completion_tokens", json_int(cap))
+    let timeout = min(remaining_ms(run), run.client.timeout_ms)
+    if timeout <= 0 { return stop(run, "Agent deadline expired", 0) }
+    let client = llm.Client(run.client.base_url, run.client.model, run.client.key_env, timeout, 1)
+    let turn = llm.exchange(client, state.messages, options)
+    let count = usage_count(turn.usage, cap)
+    # A provider can report more than the budget. Include valid overruns in metrics.
+    let total = run.tokens + min(count, 9223372036854775807 - run.tokens)
+    let attempted = Run(run.client, run.limits, run.step, run.started, run.turns + 1, total, run.calls)
+    if not turn.ok { return stop(attempted, turn.error, turn.status) }
+    if count == 0 { return stop(attempted, "Missing or invalid token usage", turn.status) }
+    if count > available { return stop(attempted, "Token budget exceeded", turn.status) }
+
+    let step = agent.interpret(state, turn)
+    let current = Run(run.client, run.limits, step, run.started, attempted.turns, total, run.calls)
+    if remaining_ms(current) == 0 { return stop(current, "Agent deadline expired", turn.status) }
+    if not step.ok or step.done { return current }
+    if count == available { return stop(current, "Token budget exhausted", turn.status) }
+    let key = call_key(step)
+    if key == "" or json_has(run.calls, key) { return stop(current, "Repeated tool request", turn.status) }
+    let calls = json_set(run.calls, key, json_bool(true))
+    return Run(run.client, run.limits, step, run.started, attempted.turns, current.tokens, calls)
+}
+
+fn start(client: llm.Client, system: str, prompt: str, tools: json, limits: Limits) -> Run {
+    let run = Run(client, limits, agent.rejected(0, "", json_null()), monotonic_ms(), 0, 0, json_object())
+    if (limits.timeout_ms < 1 or limits.timeout_ms > 300000 or client.timeout_ms < 1
+        or client.timeout_ms > 300000 or limits.completion_tokens < 1 or limits.total_tokens < 1) {
+        return stop(run, "Invalid agent limits", 0)
+    }
+    let messages = agent.messages_for(system, prompt)
+    let error = agent.initial_error(messages, tools, limits.tool_calls)
+    if error != "" { return stop(run, error, 0) }
+    return advance(run, agent.Session(tools, messages, json_object(), limits.tool_calls))
+}
+
+fn respond(run: Run, output: str) -> Run {
+    let error = agent.output_error(run.step, output)
+    if error != "" { return stop(run, error, 0) }
+    return advance(run, agent.with_result(run.step, output))
+}

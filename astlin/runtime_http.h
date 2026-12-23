@@ -31,8 +31,45 @@ static bool ast_http_header_name(const char *name) {
         if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '-' || *p == '_')) return false;
     return true;
 }
-static AstJson *ast_http_request(const char *method, const char *url, AstJson *headers,
-                                 const char *body, int64_t timeout, int line) {
+typedef struct {
+    char id[1025];
+    bool invalid;
+} AstSessionHeader;
+
+static size_t ast_http_header(char *data, size_t width, size_t count, void *context) {
+    AstSessionHeader *header = context;
+    size_t n = width * count;
+    if (n >= 5 && !memcmp(data, "HTTP/", 5)) *header = (AstSessionHeader){0};
+    const char key[] = "mcp-session-id:";
+    if (n < sizeof(key) - 1) return n;
+    for (size_t i = 0; i < sizeof(key) - 1; ++i)
+        if (tolower((unsigned char)data[i]) != key[i]) return n;
+    size_t start = sizeof(key) - 1, end = n;
+    while (start < end && (data[start] == ' ' || data[start] == '\t')) ++start;
+    while (end > start && strchr("\r\n \t", data[end - 1])) --end;
+    if (*header->id || start == end || end - start >= sizeof(header->id)) header->invalid = true;
+    for (size_t i = start; i < end; ++i)
+        if ((unsigned char)data[i] < 33 || (unsigned char)data[i] > 126) header->invalid = true;
+    if (!header->invalid) {
+        memcpy(header->id, data + start, end - start);
+        header->id[end - start] = 0;
+    }
+    return n;
+}
+
+typedef struct {
+    CURL *handle;
+    struct curl_slist *headers;
+    AstHttpBuffer output;
+    int64_t id;
+    bool stream, complete;
+    CURLcode code;
+    size_t offset, scanned;
+} AstHttpJob;
+
+static AstJson *ast_http_send(const char *method, const char *url, AstJson *headers,
+                              const char *body, int64_t timeout, AstSessionHeader *session,
+                              AstHttpJob *job, int line) {
     if (strncmp(url, "http://", 7) && strncmp(url, "https://", 8)) ast_fail(line, "HTTP URL must use http:// or https://");
     const char *authority = strstr(url, "://") + 3, *end = authority + strcspn(authority, "/?#");
     if (authority == end || memchr(authority, '@', (size_t)(end - authority))) ast_fail(line, "HTTP URL requires a host and must not embed credentials");
@@ -101,7 +138,11 @@ static AstJson *ast_http_request(const char *method, const char *url, AstJson *h
     AST_CURL_SET(CURLOPT_SSL_VERIFYHOST, 2L);
     AST_CURL_SET(CURLOPT_ACCEPT_ENCODING, "");
     AST_CURL_SET(CURLOPT_WRITEFUNCTION, ast_http_write);
-    AST_CURL_SET(CURLOPT_WRITEDATA, &output);
+    if (session) {
+        AST_CURL_SET(CURLOPT_HEADERFUNCTION, ast_http_header);
+        AST_CURL_SET(CURLOPT_HEADERDATA, session);
+    }
+    AST_CURL_SET(CURLOPT_WRITEDATA, job ? &job->output : &output);
     AST_CURL_SET(CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)(AST_DATA_LIMIT - 1));
 #if LIBCURL_VERSION_NUM >= 0x075500
     AST_CURL_SET(CURLOPT_PROTOCOLS_STR, "http,https");
@@ -110,8 +151,15 @@ static AstJson *ast_http_request(const char *method, const char *url, AstJson *h
 #endif
     if (!strcmp(method, "HEAD")) { AST_CURL_SET(CURLOPT_NOBODY, 1L); }
     else if (*body || !strcmp(method, "POST") || !strcmp(method, "PUT") || !strcmp(method, "PATCH")) {
-        AST_CURL_SET(CURLOPT_POSTFIELDS, body);
         AST_CURL_SET(CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)strlen(body));
+        AST_CURL_SET(CURLOPT_COPYPOSTFIELDS, body);
+    }
+    if (job) {
+        // libcurl owns copies of options and body. No managed references survive a poll.
+        job->output = output;
+        job->handle = handle;
+        job->headers = list;
+        return NULL;
     }
     code = curl_easy_perform(handle);
     (void)curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &status);
@@ -126,10 +174,14 @@ ast_http_finish:
     free(output.data);
     return ast_http_response((int64_t)status, text, error, line);
 }
-#else
 static AstJson *ast_http_request(const char *method, const char *url, AstJson *headers,
                                  const char *body, int64_t timeout, int line) {
-    (void)method; (void)url; (void)headers; (void)body; (void)timeout;
-    ast_fail(line, "HTTP support requires an Astlin build with libcurl");
+    return ast_http_send(method, url, headers, body, timeout, NULL, NULL, line);
+}
+static AstJson *ast_http_detailed(const char *url, AstJson *headers, const char *body, int64_t timeout, int line) {
+    AstSessionHeader session = {0};
+    AstJson *result = ast_http_send("POST", url, headers, body, timeout, &session, NULL, line);
+    if (session.invalid) result = ast_http_response(0, "", "Invalid MCP session header", line);
+    return ast_json_set(result, "session_id", ast_json_string(ast_copy_text(session.id, strlen(session.id), line)), line);
 }
 #endif
