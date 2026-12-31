@@ -1,0 +1,32 @@
+# The offline search tool of a documentation assistant.
+import "std/ai/rag.ad" as rag
+
+struct Hit {
+    id: str
+    text: str
+    source: str
+    score: float
+}
+
+fn main() {
+    var query = join(args(), " ")
+    if query == "" { query = "native executable" }
+    if len(query) > 256 { fail("Use a shorter query (up to 256 characters).") }
+
+    let notes = [
+        "Run astlin build to create a native executable.",
+        "Run astlin test to check your project test suite.",
+        "Use json_schema to generate a JSON schema from a struct.",
+        "Use the agent template to give a model a search tool."
+    ]
+    let sources = ["README.md#compiler-commands", "README.md#compiler-commands",
+                   "LANGUAGE.md#json-contracts-for-structs", "README.md#build-a-search-agent"]
+    let hits = rag.lexical(["build", "test", "schema", "agent"], notes, sources, query, 1)
+    if json_len(hits) == 0 {
+        print("No match. Try build, test, schema or agent.")
+        return
+    }
+    let best = json_decode(Hit, hits[0])
+    print(best.text)
+    print("Source:", best.source)
+}

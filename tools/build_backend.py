@@ -68,6 +68,7 @@ def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
     directory.mkdir(parents=True, exist_ok=True)
     filename = DIST + '-py3-none-any.whl'
     entries = {p.relative_to(ROOT).as_posix(): p.read_bytes() for p in package_files()}
+    entries['astlin/examples/first_agent.ad'] = (ROOT / 'examples/first_agent.ad').read_bytes()
     entries.update({f'{INFO}/{name}': data for name, data in metadata_files().items()})
     record = io.StringIO(newline='')
     writer = csv.writer(record, lineterminator='\n')
@@ -91,8 +92,11 @@ def build_sdist(sdist_directory, config_settings=None):
     for folder in ('tools', 'tests', 'examples', 'editors', 'releases', '.github'):
         files.extend(p for p in (ROOT / folder).rglob('*')
                      if p.is_file() and p.suffix in source_suffixes and '__pycache__' not in p.parts)
+    # Ship public guides without internal planning notes in nested directories.
+    files.extend(p for p in (ROOT / 'docs').glob('*.md') if p.is_file())
     files.extend(ROOT / name for name in ('astlin.py', 'pyproject.toml', 'README.md', 'LANGUAGE.md',
-                                          'CHANGELOG.md', 'RELEASING.md', 'AI.md', 'LICENSE', 'Makefile', 'astlin.json', '.gitignore')
+                                          'CHANGELOG.md', 'RELEASING.md', 'CONTRIBUTING.md', 'AI.md',
+                                          'LICENSE', 'Makefile', 'astlin.json', '.gitignore')
                  if (ROOT / name).is_file())
     with tarfile.open(directory / filename, 'w:gz') as archive:
         for path in sorted(set(files)):

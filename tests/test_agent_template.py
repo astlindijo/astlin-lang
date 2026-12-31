@@ -31,3 +31,10 @@ class AgentTemplateTests(unittest.TestCase):
             project = root / 'assistant'
             self.assertIn('Set ASTLIN_CHAT_MODEL', astlin(project, 'run', '--cc', CC))
             astlin(project, 'test', '--cc', CC, '--sanitize')
+            env['ASTLIN_CHAT_MODEL'] = 'should-not-be-called'
+            env['ASTLIN_AI_BASE_URL'] = 'invalid://must-not-connect'
+            replay = astlin(project, 'run', '--cc', CC, '--sanitize', '--', '--replay')
+            self.assertEqual(replay.splitlines(), [
+                'Replay tool: search',
+                'Astlin source files use the .ad extension. [files]',
+            ])

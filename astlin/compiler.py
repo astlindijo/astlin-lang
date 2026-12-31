@@ -1339,7 +1339,7 @@ def init_project(directory, template="basic"):
         )
         files["README.md"] = (
             f"# {name}\n\nThis agent can search three built-in Astlin notes using BM25.\n\n"
-            "Install libcurl development files and run `astlin test` to check search offline.\n\n"
+            "Install libcurl 7.66+ development files. Run `astlin test` to check search or use `astlin run -- --replay` to validate a sample tool call offline.\n\n"
             "For live answers, set `ASTLIN_CHAT_MODEL` to a model that "
             "supports Chat Completions function calls. `ASTLIN_AI_BASE_URL` defaults to "
             "`http://localhost:11434/v1`. Export `ASTLIN_AI_API_KEY` if needed.\n\n"
@@ -1432,6 +1432,11 @@ def main(argv=None):
             sub.add_argument("--sanitize", action="store_true")
         if command == "run":
             sub.epilog = "Pass program arguments after -- (available through args())."
+    demo = commands.add_parser("demo", help="search built-in notes offline, without a model or API key")
+    demo.add_argument("query", nargs="*", help="search words, e.g. native executable")
+    demo.add_argument("--source", action="store_true", help="print the editable .ad program without compiling")
+    demo.add_argument("--cc", default="cc")
+    demo.add_argument("--sanitize", action="store_true")
     init = commands.add_parser("init", help="create a new project without overwriting existing files")
     init.add_argument("directory", nargs="?", type=Path, default=Path("."))
     init.add_argument("--template", choices=("basic", "rag", "llm", "agent"), default="basic")
@@ -1444,9 +1449,21 @@ def main(argv=None):
     environment.add_argument("--cc", default="cc")
     environment.add_argument("--ai", action="store_true", help="also verify JSON/vector kernels and libcurl linkage without network requests")
     args = parser.parse_args(arguments)
-    if separator and args.command != "run":
-        parser.error("program arguments after -- are only supported by run")
+    if separator and args.command not in {"run", "demo"}:
+        parser.error("program arguments after -- are only supported by run and demo")
     try:
+        if args.command == "demo":
+            # Wheels bundle the same example as the source checkout.
+            package = Path(__file__).resolve().parent
+            example = Path("examples/first_agent.ad")
+            args.file = package / example
+            if not args.file.is_file():
+                args.file = package.parent / example
+            if args.source:
+                print(args.file.read_text(encoding="utf-8"), end="")
+                return 0
+            program_args = args.query + program_args
+            args.command = "run"
         if args.command == "init":
             init_project(args.directory, args.template)
             return 0

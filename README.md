@@ -1,27 +1,71 @@
 # Astlin
 
-**Astlin is a statically typed `.ad` language with native executables and an AI application toolkit.**
+**Build AI agents and LLM applications in a statically typed language that compiles to native executables.**
 
-[Source](https://github.com/astlindijo/astlin-lang) ·
-[Releases](https://github.com/astlindijo/astlin-lang/releases) ·
-[Issues](https://github.com/astlindijo/astlin-lang/issues) · [MIT license](LICENSE)
+[Try the demo](#quickstart) · [Build an agent](#build-a-search-agent) · [Releases](https://github.com/astlindijo/astlin-lang/releases) · [Contribute](CONTRIBUTING.md)
 
 [![Astlin CI](https://github.com/astlindijo/astlin-lang/actions/workflows/ci.yml/badge.svg)](https://github.com/astlindijo/astlin-lang/actions/workflows/ci.yml)
 
-Development version **0.3.0** adds typed JSON, optional native HTTP, chat/embedding
-clients, tool-calling agents, validated structured outputs, offline BM25, vector
-retrieval, source-bearing RAG pipelines, and CPU numeric kernels. It builds on
-the compiler, collector, modules, structs, project tools, and
-VS Code syntax support introduced in 0.2. The compiler uses Python's standard library;
-compiled programs run independently of Python unless they use the optional Python
-bridge. HTTP programs additionally link libcurl.
+Astlin is an experimental MIT-licensed language for AI applications. Define a struct
+once to generate a model’s JSON schema and decode validated replies into typed values.
+Use local search as an agent tool and keep control of what gets executed.
 
-See [AI.md](AI.md) for the complete AI guide, API contracts, and current limits.
-The published 0.2.0 release remains available; these 0.3 changes are a development update.
+## Quickstart
 
-## AI application guide
+You need **Python 3.10+** and **Clang or GCC** available as `cc`.
 
-| Goal | Start here |
+```sh
+git clone https://github.com/astlindijo/astlin-lang.git
+cd astlin-lang
+python3 -m astlin demo
+```
+
+```text
+Run astlin build to create a native executable.
+Source: README.md#compiler-commands
+```
+
+The demo ranks built-in documentation with BM25. It needs no model, API key, or
+libcurl. Try `python3 -m astlin demo schema` or print the editable program with
+`python3 -m astlin demo --source`. See [the example](examples/first_agent.ad).
+
+To install the CLI in a virtual environment, download the 0.3.0 wheel from
+[GitHub Releases](https://github.com/astlindijo/astlin-lang/releases) and run:
+
+```sh
+python3 -m pip install --no-index ./astlin_lang-0.3.0-py3-none-any.whl
+astlin demo
+```
+
+You can also install from the checkout with `python3 -m pip install --no-index .`.
+The compiler has no Python package dependencies. The offline examples build and run
+on Ubuntu and macOS in CI. The language and library APIs are experimental.
+
+## Build a search agent
+
+Install the [libcurl 7.66+ development libraries](AI.md#configure-a-model-server)
+for the agent template.
+
+```sh
+python3 -m astlin init my-agent --template agent
+python3 -m astlin test my-agent/tests --sanitize
+python3 -m astlin run my-agent/src/main.ad -- --replay
+```
+
+Replay validates a sample model tool call and runs the same local search used by
+the live agent. It uses no model or network connection. To try live answers,
+configure a Chat Completions model with function calling and run:
+
+```sh
+python3 -m astlin run my-agent/src/main.ad -- "Which extension does Astlin use?"
+```
+
+The configured server receives the question and search results. The project
+allows up to three searches. See [the agent loop](AI.md#build-a-tool-calling-agent).
+
+## Learn by building
+
+| Goal | Example |
 | --- | --- |
 | Generate a model schema from a struct | [Typed JSON contracts](LANGUAGE.md#json-contracts-for-structs) |
 | Evaluate a model against labeled examples | [Support ticket triage](docs/TRIAGE.md) |
@@ -32,80 +76,9 @@ The published 0.2.0 release remains available; these 0.3 changes are a developme
 | Call a trusted local Python script | [Python bridge](docs/PYTHON.md) |
 | Multiply matrices on an Apple GPU | [Metal and CPU fallback](docs/GPU.md) |
 
-## Build a search agent
-
-```sh
-python3 -m astlin init my-agent --template agent
-python3 -m astlin test my-agent/tests --sanitize
-```
-
-The generated project includes a local search tool and an offline test. It needs
-libcurl 7.66 or later. For live answers, [configure a compatible model](AI.md#configure-a-model-server)
-and run `python3 -m astlin run my-agent/src/main.ad -- "Which extension does Astlin use?"`.
-The model receives the question and search results. The application validates
-each request and allows up to three searches.
-
-See the [agent loop](AI.md#build-a-tool-calling-agent) and
-[structured data extraction example](AI.md#extract-structured-data).
-
-## Try AI features offline
-
-```sh
-python3 -m astlin run examples/ai_demo.ad
-python3 -m astlin init my-rag --template rag
-```
-
-The RAG template performs BM25 lexical retrieval without a model, key, or network.
-For configured model servers, use `init --template llm`, `doctor --ai`, and the live
-examples in `examples/ai/live/`. Those require libcurl and actually call the endpoint
-you configure; automated tests use a local mock server and dummy keys.
-
-```text
-import "std/math.ad" as math
-
-struct Person {
-    name: str
-    age: int
-}
-
-fn main() {
-    let person = Person("Astlin", 1)
-    var scores = [10, 20]
-    scores = append(scores, math.square(5))
-    print(person.name, scores)
-}
-```
-
-## Get started
-
-Requirements: **Python 3.10+** and **Clang or GCC** available as `cc`.
-CI validation passes on Ubuntu and macOS with Python 3.10 and 3.14. Local development
-also validates macOS ARM64. Windows has not yet been validated.
-
-From this checkout, no installation is needed:
-
-```sh
-python3 -m astlin doctor
-python3 -m astlin run
-python3 -m astlin test
-python3 -m astlin build
-./build/astlin-demo
-```
-
-`python3 astlin.py` is also supported. To install the `astlin` command in your Python
-environment, including offline:
-
-```sh
-python3 -m pip install --no-index .
-astlin --version
-```
-
-For a release installation, download its `.whl` file from
-[GitHub Releases](https://github.com/astlindijo/astlin-lang/releases) and run
-`python3 -m pip install ./astlin_lang-0.2.0-py3-none-any.whl`.
-
-The build backend needs no third-party build packages. A C compiler is needed only
-to build or run Astlin programs, not to install the compiler or check source types.
+Try the [language tour](examples/tour.ad), read the [AI guide](AI.md), or pick a
+[starter contribution](CONTRIBUTING.md). Share a reproducible example or suggest
+a workflow using the [issue forms](https://github.com/astlindijo/astlin-lang/issues/new/choose).
 
 ## Create your own project
 

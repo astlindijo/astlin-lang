@@ -1,0 +1,34 @@
+name: Bug report
+description: Report a compiler, runtime, library or tooling failure.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This report is public. Use synthetic data. Remove credentials, headers, session IDs, private URLs and local paths. Keep security vulnerabilities and full logs out of public issues.
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Include Astlin version or commit, operating system, architecture, Python version and C compiler if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How can we reproduce this?
+      description: Include a minimal .ad program and the exact command. For AI calls, use a small synthetic response if possible.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include only the relevant redacted error lines.
+    validations:
+      required: true

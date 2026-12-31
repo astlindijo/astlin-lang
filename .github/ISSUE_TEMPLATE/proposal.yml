@@ -1,0 +1,26 @@
+name: Feature or documentation proposal
+description: Suggest a language feature, developer tool, example or guide.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please use synthetic examples. Leave out keys, private prompts, customer data and internal URLs.
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you trying to build or learn?
+      description: Describe where the current language, tools or documentation get in your way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help?
+      description: A short before-and-after .ad example or a link to a confusing passage is welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: Alternatives and compatibility
+      description: Share workarounds you tried or existing programs this might affect.

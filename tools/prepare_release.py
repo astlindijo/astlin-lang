@@ -22,16 +22,24 @@ def prepare(output):
     output.mkdir(parents=True, exist_ok=True)
     wheel = output / build_backend.build_wheel(output)
     source = output / build_backend.build_sdist(output)
-    required = {'astlin/__init__.py', 'astlin/__main__.py', 'astlin/compiler.py',
-                'astlin/runtime.h', 'astlin/runtime_json.h', 'astlin/runtime_ai.h', 'astlin/runtime_http.h',
-                'astlin/ai_builtins.py', 'astlin/std/math.ad', 'astlin/std/text.ad',
-                'astlin/std/ai/http.ad', 'astlin/std/ai/llm.ad', 'astlin/std/ai/rag.ad',
-                'astlin/std/ai/pipeline.ad', 'astlin/std/ai/tensor.ad',
-                'astlin/templates/rag/main.ad', 'astlin/templates/llm/main.ad'}
+    required = {'astlin/__init__.py', 'astlin/__main__.py', 'astlin/compiler.py', 'astlin/runtime.h',
+                'astlin/ai_builtins.py', 'astlin/std/math.ad', 'astlin/std/text.ad'}
+    for name in ('json', 'ai', 'http', 'async', 'gpu', 'python', 'storage'):
+        required.add(f'astlin/runtime_{name}.h')
+    for name in ('http', 'llm', 'rag', 'pipeline', 'tensor', 'agent', 'async', 'gpu', 'guarded',
+                 'mcp', 'memory', 'python', 'schema', 'stream', 'structured'):
+        required.add(f'astlin/std/ai/{name}.ad')
+    for name in ('rag', 'llm', 'agent'):
+        required.add(f'astlin/templates/{name}/main.ad')
     with zipfile.ZipFile(wheel) as archive:
         names = set(archive.namelist())
-        if not (required | {f'{build_backend.INFO}/licenses/LICENSE'}) <= names:
-            raise ValueError('wheel is missing compiler/runtime/library files')
+        demo = 'astlin/examples/first_agent.ad'
+        wheel_files = required | {demo, f'{build_backend.INFO}/licenses/LICENSE', f'{build_backend.INFO}/entry_points.txt'}
+        missing = wheel_files - names
+        if missing:
+            raise ValueError('wheel is missing: ' + ', '.join(sorted(missing)))
+        if archive.read(demo) != (ROOT / 'examples/first_agent.ad').read_bytes():
+            raise ValueError('wheel demo differs from the source example')
         metadata = BytesParser().parsebytes(archive.read(f'{build_backend.INFO}/METADATA'))
         if metadata['Name'] != 'astlin-lang' or metadata['Version'] != version:
             raise ValueError('wheel metadata version/name does not match the compiler')
@@ -42,9 +50,16 @@ def prepare(output):
         if any('.DS_Store' in Path(name).parts or '__pycache__' in Path(name).parts for name in names):
             raise ValueError('source archive contains local metadata or caches')
         expected = required | {'pyproject.toml', 'tools/build_backend.py', 'tools/prepare_release.py',
-                               'README.md', 'LANGUAGE.md', 'AI.md', 'RELEASING.md', 'LICENSE', f'releases/v{version}.md'}
-        if not {f'{build_backend.DIST}/{name}' for name in expected} <= names:
-            raise ValueError('source archive is missing release or build files')
+                               'README.md', 'LANGUAGE.md', 'AI.md', 'CONTRIBUTING.md', 'RELEASING.md',
+                               'LICENSE', f'releases/v{version}.md', 'examples/first_agent.ad',
+                               'examples/ai_demo.ad', 'examples/ai/live/conversation.ad', 'examples/ai/live/triage.ad',
+                               'examples/ai/triage_cases.json', 'examples/ai/triage_challenge.json',
+                               'examples/ai/triage_validation.json'}
+        for guide in ('AGENT_LIMITS', 'CONVERSATIONS', 'GPU', 'MCP', 'PYTHON', 'TRIAGE'):
+            expected.add(f'docs/{guide}.md')
+        missing = {name for name in expected if f'{build_backend.DIST}/{name}' not in names}
+        if missing:
+            raise ValueError('source archive is missing: ' + ', '.join(sorted(missing)))
         member = archive.extractfile(f'{build_backend.DIST}/PKG-INFO')
         if member is None or BytesParser().parsebytes(member.read())['Version'] != version:
             raise ValueError('source archive metadata version does not match the compiler')
